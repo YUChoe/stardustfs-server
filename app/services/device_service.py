@@ -183,13 +183,15 @@ class DeviceService:
         for s in sources:
             await self.db.execute(
                 "INSERT INTO device_sources (device_id, source_id, type, "
-                "capacity_bytes, used_bytes, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+                "capacity_bytes, used_bytes, state, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (
                     device_id,
                     s["source_id"],
                     s["type"],
                     int(s["capacity_bytes"]),
                     int(s["used_bytes"]),
+                    s.get("state", "ready"),
                     now,
                 ),
             )
@@ -204,7 +206,8 @@ class DeviceService:
         """사용자의 모든 device 소스를 devices와 조인해 반환한다(is_online 실시간 판정)."""
         cursor = await self.db.execute(
             "SELECT ds.device_id, d.name AS device_name, ds.source_id, ds.type, "
-            "ds.capacity_bytes, ds.used_bytes, ds.updated_at, d.last_heartbeat "
+            "ds.capacity_bytes, ds.used_bytes, ds.state, ds.updated_at, "
+            "d.last_heartbeat "
             "FROM device_sources ds JOIN devices d ON ds.device_id = d.id "
             "WHERE d.user_id = ?",
             (user_id,),
@@ -218,6 +221,7 @@ class DeviceService:
                 "type": row["type"],
                 "capacity_bytes": row["capacity_bytes"],
                 "used_bytes": row["used_bytes"],
+                "state": row["state"],
                 "is_online": self.is_device_online(row["last_heartbeat"]),
                 "updated_at": row["updated_at"],
             }

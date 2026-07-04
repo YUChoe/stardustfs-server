@@ -48,6 +48,29 @@ async def test_report_and_list_sources(client: AsyncClient, auth_headers: dict):
 
 
 @pytest.mark.asyncio
+async def test_source_state_reported_and_defaulted(
+    client: AsyncClient, auth_headers: dict
+):
+    """state를 신고하면 조회에 반영되고, 미전송(구버전)이면 'ready'로 기본 처리된다."""
+    dev_id = await _register(client, auth_headers, "PC-A")
+    resp = await client.put(
+        f"/devices/{dev_id}/sources",
+        json={"sources": [
+            {"source_id": "init", "type": "loopback",
+             "capacity_bytes": 10, "used_bytes": 0, "state": "initializing"},
+            {"source_id": "noState", "type": "loopback",
+             "capacity_bytes": 10, "used_bytes": 0},  # state 미전송 → ready
+        ]},
+        headers=auth_headers,
+    )
+    assert resp.status_code == 200
+    rows = (await client.get("/devices/sources", headers=auth_headers)).json()
+    by_id = {r["source_id"]: r for r in rows}
+    assert by_id["init"]["state"] == "initializing"
+    assert by_id["noState"]["state"] == "ready"
+
+
+@pytest.mark.asyncio
 async def test_report_replaces_previous(client: AsyncClient, auth_headers: dict):
     """재신고는 전량 교체(멱등)된다."""
     dev_id = await _register(client, auth_headers, "PC-A")

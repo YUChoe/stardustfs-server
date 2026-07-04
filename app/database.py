@@ -118,6 +118,7 @@ CREATE TABLE IF NOT EXISTS device_sources (
     type TEXT NOT NULL,
     capacity_bytes INTEGER NOT NULL DEFAULT 0,
     used_bytes INTEGER NOT NULL DEFAULT 0,
+    state TEXT NOT NULL DEFAULT 'ready',
     updated_at TEXT NOT NULL DEFAULT (datetime('now')),
     PRIMARY KEY (device_id, source_id)
 );
@@ -140,9 +141,24 @@ async def init_db() -> None:
         await db.execute("PRAGMA journal_mode=WAL")
         await db.execute("PRAGMA foreign_keys=ON")
         await db.executescript(SCHEMA_SQL)
+        await _migrate(db)
         await db.commit()
 
     logger.info(f"Database initialised at {db_path}")
+
+
+async def _migrate(db: aiosqlite.Connection) -> None:
+    """기존 DB에 대한 멱등 마이그레이션(ADD COLUMN 등). CREATE TABLE IF NOT EXISTS는
+    기존 테이블에 컬럼을 추가하지 못하므로 여기서 보강한다."""
+    # device_sources.state: 소스 단위 상태(ready|initializing). 기존 행은 'ready'.
+    cursor = await db.execute("PRAGMA table_info(device_sources)")
+    cols = {row[1] for row in await cursor.fetchall()}
+    if "state" not in cols:
+        await db.execute(
+            "ALTER TABLE device_sources ADD COLUMN state TEXT NOT NULL "
+            "DEFAULT 'ready'"
+        )
+        logger.info("Migration: added device_sources.state")
 
 
 @asynccontextmanager

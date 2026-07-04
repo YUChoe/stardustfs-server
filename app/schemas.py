@@ -101,6 +101,8 @@ class DeviceSourceItem(BaseModel):
     type: str = Field(min_length=1)
     capacity_bytes: int = Field(ge=0)
     used_bytes: int = Field(ge=0)
+    # 소스 단위 상태(ready|initializing). 구버전 클라이언트 미전송 시 'ready'.
+    state: str = Field(default="ready")
 
 
 class DeviceSourcesReport(BaseModel):
@@ -118,6 +120,7 @@ class DeviceSourceEntry(BaseModel):
     type: str
     capacity_bytes: int
     used_bytes: int
+    state: str
     is_online: bool
     updated_at: str
 

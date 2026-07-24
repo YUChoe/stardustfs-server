@@ -134,6 +134,36 @@ class MetadataUploadResponse(BaseModel):
     version: int
 
 
+class MetadataRecordUpload(BaseModel):
+    """업로드할 레코드 1건 (encrypted_record는 base64)."""
+
+    record_id: str = Field(min_length=1)
+    encrypted_record: str = Field(min_length=1)
+
+
+class MetadataRecordsUploadRequest(BaseModel):
+    """레코드 증분 업로드 요청 (파셜 동기화)."""
+
+    base_version: int = Field(ge=0)
+    records: list[MetadataRecordUpload] = Field(default_factory=list)
+    purge_ids: list[str] = Field(default_factory=list)
+
+
+class MetadataRecordDownload(BaseModel):
+    """다운로드 레코드 1건 (encrypted_record는 base64)."""
+
+    record_id: str
+    record_version: int
+    encrypted_record: str
+
+
+class MetadataRecordsDownloadResponse(BaseModel):
+    """레코드 증분 다운로드 응답 (파셜 동기화)."""
+
+    current_version: int
+    records: list[MetadataRecordDownload] = Field(default_factory=list)
+
+
 # === Share 관련 (MVP5) ===
 
 

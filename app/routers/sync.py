@@ -8,9 +8,15 @@ from fastapi.responses import JSONResponse, Response
 
 import aiosqlite
 
+import base64
+
 from app.dependencies import get_current_user, get_db
 from app.exceptions import StardustException
-from app.schemas import MetadataUploadResponse
+from app.schemas import (
+    MetadataRecordsDownloadResponse,
+    MetadataRecordsUploadRequest,
+    MetadataUploadResponse,
+)
 from app.services.sync_service import SyncService
 from app.services.version_notifier import VersionNotifier
 
@@ -125,6 +131,67 @@ async def metadata_status(
     # tombstone GC 정책값을 클라이언트에 전달 (서버는 GC를 직접 수행하지 않음)
     status["tombstone_retention_days"] = get_settings().tombstone_retention_days
     return status
+
+
+@router.get("/metadata/records", response_model=MetadataRecordsDownloadResponse)
+async def download_metadata_records(
+    since: int = 0,
+    current_user: dict = Depends(get_current_user),
+    db: aiosqlite.Connection = Depends(get_db),
+):
+    """레코드 증분 다운로드 (파셜 동기화).
+
+    record_version > since 인 레코드와 현재 통합 version을 반환한다.
+    기존 전체 blob만 있는 user(레코드 미지원)에게는 404를 반환해 클라이언트가
+    전체 blob 경로로 초기화하도록 한다(점진 전환).
+    """
+    service = SyncService(db)
+    if not await service.records_supported(current_user["id"]):
+        raise StardustException(404, "Record-level metadata sync not available")
+    version, records = await service.download_records(current_user["id"], since)
+    return {
+        "current_version": version,
+        "records": [
+            {
+                "record_id": rec["record_id"],
+                "record_version": rec["record_version"],
+                "encrypted_record": base64.b64encode(
+                    rec["encrypted_record"]
+                ).decode("ascii"),
+            }
+            for rec in records
+        ],
+    }
+
+
+@router.put("/metadata/records", response_model=MetadataUploadResponse)
+async def upload_metadata_records(
+    request: Request,
+    payload: MetadataRecordsUploadRequest,
+    current_user: dict = Depends(get_current_user),
+    db: aiosqlite.Connection = Depends(get_db),
+):
+    """레코드 증분 업로드 (파셜 동기화, base_version CAS).
+
+    base_version이 서버 현재 version과 다르면 409를 반환한다. 성공 시 version을
+    1 증가시키고 롱폴러를 깨운다.
+    """
+    records: list[dict] = []
+    for item in payload.records:
+        try:
+            raw = base64.b64decode(item.encrypted_record)
+        except (ValueError, TypeError):
+            raise StardustException(
+                422, f"encrypted_record is not valid base64: {item.record_id}"
+            )
+        records.append({"record_id": item.record_id, "encrypted_record": raw})
+
+    service = SyncService(db)
+    version = await service.upload_records(
+        current_user["id"], payload.base_version, records, payload.purge_ids
+    )
+    get_version_notifier(request).notify(current_user["id"])
+    return {"version": version}
 
 
 @router.put("/key", status_code=status.HTTP_200_OK)

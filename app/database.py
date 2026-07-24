@@ -47,6 +47,26 @@ CREATE INDEX IF NOT EXISTS idx_metadata_backups_user_id ON metadata_backups(user
 CREATE UNIQUE INDEX IF NOT EXISTS idx_metadata_backups_user_version
     ON metadata_backups(user_id, version);
 
+-- 파셜/증분 메타데이터 동기화: 레코드 단위 암호문 저장 (zero-knowledge: record_id는
+-- 경로의 HMAC hex, encrypted_record는 패딩+AES-GCM 암호문. 평문은 저장하지 않음).
+CREATE TABLE IF NOT EXISTS metadata_records (
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    record_id TEXT NOT NULL,
+    encrypted_record BLOB NOT NULL,
+    record_version INTEGER NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (user_id, record_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_metadata_records_version
+    ON metadata_records(user_id, record_version);
+
+-- 파셜 동기화용 user별 글로벌 version 카운터 (metadata_backups.version과 동일 의미).
+CREATE TABLE IF NOT EXISTS metadata_version (
+    user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    current_version INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS key_backups (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id TEXT NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,

@@ -47,6 +47,28 @@
 
 인덱스: `idx_metadata_backups_user_id (user_id)`, `idx_metadata_backups_user_version (user_id, version) UNIQUE`
 
+### metadata_records
+파셜/증분 동기화용 레코드 단위 암호문 저장 (zero-knowledge). record_id는 경로의
+HMAC hex(불투명), encrypted_record는 256B 패딩 후 AES-256-GCM 암호문.
+
+| 컬럼 | 타입 | 제약 | 설명 |
+|------|------|------|------|
+| user_id | TEXT | NOT NULL, FK users(id) ON DELETE CASCADE | 소유자 |
+| record_id | TEXT | NOT NULL | 경로 HMAC-SHA256 hex (불투명 식별자) |
+| encrypted_record | BLOB | NOT NULL | 패딩 + AES-256-GCM(FileMetadata JSON) |
+| record_version | INTEGER | NOT NULL | 마지막 변경 시점의 글로벌 version |
+| updated_at | TEXT | NOT NULL, 기본값 datetime('now') | 갱신 시각 |
+
+PK: `(user_id, record_id)`. 인덱스: `idx_metadata_records_version (user_id, record_version)`
+
+### metadata_version
+파셜 동기화용 user별 글로벌 version 카운터 (metadata_backups.version과 동일 의미).
+
+| 컬럼 | 타입 | 제약 | 설명 |
+|------|------|------|------|
+| user_id | TEXT | PK, FK users(id) ON DELETE CASCADE | 소유자 |
+| current_version | INTEGER | NOT NULL, 기본값 0 | 현재 글로벌 version (CAS) |
+
 ### key_backups
 사용자별 암호화된 master_key 백업 (user_id당 1개, upsert).
 

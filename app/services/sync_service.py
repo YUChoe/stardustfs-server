@@ -136,16 +136,150 @@ class SyncService:
         return {"version": row["version"], "uploaded_at": row["uploaded_at"]}
 
     async def get_current_version(self, user_id: str) -> int:
-        """현재 메타데이터 version을 반환한다. 백업이 없으면 0."""
+        """현재 메타데이터 version을 반환한다. 백업이 없으면 0.
+
+        전체 blob(metadata_backups)과 레코드 카운터(metadata_version) 중 큰 값을
+        반환한다. 두 동기화 모드가 동일한 단조 증가 version 네임스페이스를 공유하므로
+        롱폴링(wait)도 레코드 모드 변경을 정확히 감지한다.
+        """
+        return await self._effective_version(user_id)
+
+    async def _effective_version(self, user_id: str) -> int:
+        """blob version과 레코드 카운터 version 중 큰 값(통합 version)."""
         cursor = await self.db.execute(
-            "SELECT MAX(version) as max_ver FROM metadata_backups "
-            "WHERE user_id = ?",
+            "SELECT "
+            "COALESCE((SELECT MAX(version) FROM metadata_backups "
+            "WHERE user_id = ?), 0) AS bv, "
+            "COALESCE((SELECT current_version FROM metadata_version "
+            "WHERE user_id = ?), 0) AS mv",
+            (user_id, user_id),
+        )
+        row = await cursor.fetchone()
+        return max(int(row["bv"]), int(row["mv"]))
+
+    async def records_supported(self, user_id: str) -> bool:
+        """레코드 모드 사용 가능 여부.
+
+        레코드/카운터가 이미 있으면 True. 아무 데이터도 없으면(신규 user) True로
+        초기 동기화를 허용한다. 기존 전체 blob만 있는 user는 False를 반환해
+        클라이언트가 전체 blob 경로로 초기화하도록 한다(점진 전환).
+        """
+        cursor = await self.db.execute(
+            "SELECT "
+            "(SELECT COUNT(*) FROM metadata_records WHERE user_id = ?) AS rec, "
+            "(SELECT COUNT(*) FROM metadata_version WHERE user_id = ?) AS ver",
+            (user_id, user_id),
+        )
+        row = await cursor.fetchone()
+        if row["rec"] > 0 or row["ver"] > 0:
+            return True
+        cursor = await self.db.execute(
+            "SELECT COUNT(*) AS c FROM metadata_backups WHERE user_id = ?",
             (user_id,),
         )
         row = await cursor.fetchone()
-        if row is None or row["max_ver"] is None:
-            return 0
-        return int(row["max_ver"])
+        return int(row["c"]) == 0
+
+    async def download_records(
+        self, user_id: str, since: int
+    ) -> tuple[int, list[dict]]:
+        """record_version > since 인 레코드와 현재 통합 version을 반환한다.
+
+        Returns:
+            (current_version, records). records는 record_id/record_version/
+            encrypted_record(bytes)를 담은 dict 목록.
+        """
+        version = await self._effective_version(user_id)
+        cursor = await self.db.execute(
+            "SELECT record_id, encrypted_record, record_version "
+            "FROM metadata_records WHERE user_id = ? AND record_version > ? "
+            "ORDER BY record_version",
+            (user_id, since),
+        )
+        rows = await cursor.fetchall()
+        records = [
+            {
+                "record_id": row["record_id"],
+                "record_version": int(row["record_version"]),
+                "encrypted_record": bytes(row["encrypted_record"]),
+            }
+            for row in rows
+        ]
+        return version, records
+
+    async def upload_records(
+        self,
+        user_id: str,
+        base_version: int,
+        records: list[dict],
+        purge_ids: list[str],
+    ) -> int:
+        """레코드 배치를 업서트하고 purge를 적용한다 (단일 트랜잭션 CAS).
+
+        base_version이 현재 통합 version과 일치할 때만 기록을 허용한다.
+        metadata_version 행이 없으면 기존 blob version을 이어받아 seed한 뒤
+        조건부 UPDATE로 CAS를 원자적으로 수행한다(동시 업로드 중 하나만 성공).
+
+        Args:
+            records: {record_id, encrypted_record(bytes)} 목록.
+            purge_ids: 제거할 record_id 목록.
+
+        Returns:
+            새 통합 version.
+
+        Raises:
+            MetadataVersionConflictError: base_version이 현재 version과 불일치.
+        """
+        from app.exceptions import MetadataVersionConflictError
+
+        # metadata_version 행이 없으면 기존 blob version을 이어받아 seed(멱등).
+        await self.db.execute(
+            "INSERT OR IGNORE INTO metadata_version (user_id, current_version) "
+            "SELECT ?, COALESCE("
+            "(SELECT MAX(version) FROM metadata_backups WHERE user_id = ?), 0)",
+            (user_id, user_id),
+        )
+
+        new_version = base_version + 1
+        cursor = await self.db.execute(
+            "UPDATE metadata_version SET current_version = ? "
+            "WHERE user_id = ? AND current_version = ?",
+            (new_version, user_id, base_version),
+        )
+        if cursor.rowcount == 0:
+            # CAS 충돌: 다른 디바이스가 먼저 올렸거나 base_version이 어긋남
+            await self.db.rollback()
+            current = await self._effective_version(user_id)
+            logger.warning(
+                "Records CAS conflict for user %s: base=%s, current=%s",
+                user_id, base_version, current,
+            )
+            raise MetadataVersionConflictError(current)
+
+        for rec in records:
+            await self.db.execute(
+                "INSERT INTO metadata_records "
+                "(user_id, record_id, encrypted_record, record_version) "
+                "VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(user_id, record_id) DO UPDATE SET "
+                "encrypted_record = excluded.encrypted_record, "
+                "record_version = excluded.record_version, "
+                "updated_at = datetime('now')",
+                (user_id, rec["record_id"], rec["encrypted_record"], new_version),
+            )
+
+        for record_id in purge_ids:
+            await self.db.execute(
+                "DELETE FROM metadata_records WHERE user_id = ? AND record_id = ?",
+                (user_id, record_id),
+            )
+
+        await self.db.commit()
+        logger.info(
+            "Records uploaded for user %s: %d upsert, %d purge, version=%d",
+            user_id, len(records), len(purge_ids), new_version,
+        )
+        return new_version
 
     async def upload_key(self, user_id: str, blob: bytes) -> None:
         """암호화 키 blob 저장 (upsert)."""

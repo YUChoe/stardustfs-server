@@ -42,7 +42,7 @@ StardustFS는 여러 디바이스의 스토리지를 하나의 가상 파일서�
 
 ## 클라이언트 핵심 컴포넌트 (stardustlib/)
 
-- `jbod_manager.py`: JBOD 스토리지 통합. 파일 읽기/쓰기 라우팅의 중심.
+- `storage_pool.py`: 스토리지 풀 통합. 파일 읽기/쓰기 라우팅의 중심.
   `read_file`은 metadata의 device_id로 로컬/원격을 분기한다(원격은 P2P/릴레이 fetch
   후 로컬 복호화). `write_file`은 로컬 소유는 덮어쓰기, 원격 소유는 소유권 이전
   (takeover) + orphan GC.

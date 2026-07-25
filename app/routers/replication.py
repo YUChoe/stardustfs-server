@@ -29,11 +29,16 @@ router = APIRouter(prefix="/replication", tags=["replication"])
 
 @router.get("/policy", response_model=ReplicationPolicy)
 async def get_policy(current_user: dict = Depends(get_current_user)):
-    """리플리케이션 정책(상호 보관 비율·목표 복제본 수)을 반환한다."""
+    """리플리케이션·전송 정책을 반환한다(프로비저닝).
+
+    상호 보관 비율·목표 복제본 수 + 기능 스위치(p2p_enabled, hosting_enabled).
+    """
     settings = get_settings()
     return ReplicationPolicy(
         reciprocity_fraction=settings.replication_reciprocity_fraction,
         min_replicas=settings.replication_min_replicas,
+        p2p_enabled=settings.policy_p2p_enabled,
+        hosting_enabled=settings.replication_hosting_enabled,
     )
 
 

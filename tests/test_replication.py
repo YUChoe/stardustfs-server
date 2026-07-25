@@ -36,6 +36,31 @@ async def test_policy_returns_defaults(client: AsyncClient):
     body = r.json()
     assert body["reciprocity_fraction"] == 0.5
     assert body["min_replicas"] == 1
+    # 프로비저닝 스위치는 기본 허용
+    assert body["p2p_enabled"] is True
+    assert body["hosting_enabled"] is True
+
+
+@pytest.mark.asyncio
+async def test_policy_reflects_provisioning_switches(
+    client: AsyncClient, monkeypatch
+):
+    """설정으로 p2p/호스팅을 끄면 정책 응답에 반영된다(엔터프라이즈 격리 등)."""
+    import app.routers.replication as replication_module
+    from app.config import get_settings
+
+    # get_settings는 lru_cache로 공유되므로 라우터가 쓰는 참조를 사본으로 교체한다.
+    gated = get_settings().model_copy(
+        update={"policy_p2p_enabled": True,
+                "replication_hosting_enabled": False}
+    )
+    monkeypatch.setattr(replication_module, "get_settings", lambda: gated)
+
+    a = await _token(client, "rep-policy-switch@example.com")
+    r = await client.get("/replication/policy", headers=_h(a))
+    body = r.json()
+    assert body["p2p_enabled"] is True
+    assert body["hosting_enabled"] is False
 
 
 @pytest.mark.asyncio

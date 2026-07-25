@@ -46,6 +46,11 @@ class Settings(BaseSettings):
     # 리플리케이션 정책 (클라이언트가 /replication/policy로 내려받음)
     replication_reciprocity_fraction: float = 0.5  # 제공 용량 중 타인 보관 허용 비율
     replication_min_replicas: int = 1              # 목표 복제본 수(원본 외 추가 사본)
+    # 프로비저닝: 클라이언트가 정책으로 내려받는 기능 스위치(기본 허용).
+    # p2p_enabled=False는 피어 서빙 자체를 끄므로 내 다른 기기의 파일 접근도 막힌다.
+    # 엔터프라이즈(자체 풀 격리)는 보통 p2p는 켜고 hosting만 끈다.
+    policy_p2p_enabled: bool = True               # 피어 서빙(P2P 서버) 허용
+    replication_hosting_enabled: bool = True      # 타 사용자 청크 보관(호스팅) 허용
 
     # 릴레이 정책 — 서버 경유 P2P 릴레이는 서버 대역폭을 쓰는 최후 수단이므로 상품
     # 정책으로 허가를 통제한다. 허가하지 않으면 POST /relay/request가 403으로 거부된다.

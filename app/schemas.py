@@ -327,7 +327,13 @@ class ChunkInfo(BaseModel):
 
 
 class ReplicationPolicy(BaseModel):
-    """클라이언트가 내려받는 리플리케이션 정책."""
+    """클라이언트가 내려받는 리플리케이션·전송 정책(프로비저닝).
+
+    p2p_enabled/hosting_enabled는 기능 스위치다. 구버전 클라이언트는 이 필드를
+    무시하고 로컬 설정을 쓴다(기본 허용이므로 동작 차이 없음).
+    """
 
     reciprocity_fraction: float
     min_replicas: int
+    p2p_enabled: bool = True       # 피어 서빙 허용(끄면 내 기기 간 접근도 막힘)
+    hosting_enabled: bool = True   # 타 사용자 청크 보관 허용

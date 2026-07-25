@@ -53,15 +53,28 @@ class ReplicationService:
 
     async def register_chunk(
         self, owner_user_id: str, chunk_id: str, file_ref: str,
-        idx: int, size: int,
+        idx: int, size: int, chunk_hash: str | None = None,
     ) -> None:
-        """청크를 등록한다(소유자 기준). 이미 있으면 유지."""
+        """청크를 등록한다(소유자 기준). 이미 있으면 유지.
+
+        chunk_hash(암호문 내용 SHA-256 hex)는 소유자 클라이언트가 계산해 보낸다.
+        기존 행의 hash가 비어 있으면 채운다(레거시 청크 백필 — 재복제 시 갱신).
+        내용이 바뀐 청크는 새 해시로 갱신된다.
+        """
         await self.db.execute(
             "INSERT OR IGNORE INTO chunks "
-            "(chunk_id, owner_user_id, file_ref, idx, size) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (chunk_id, owner_user_id, file_ref, idx, size),
+            "(chunk_id, owner_user_id, file_ref, idx, size, hash) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (chunk_id, owner_user_id, file_ref, idx, size, chunk_hash),
         )
+        if chunk_hash:
+            # 이미 존재하던 행(INSERT OR IGNORE로 건너뜀)의 해시를 갱신한다.
+            # 소유자 본인 청크만 대상(다른 사용자 청크 변조 방지).
+            await self.db.execute(
+                "UPDATE chunks SET hash = ? "
+                "WHERE chunk_id = ? AND owner_user_id = ?",
+                (chunk_hash, chunk_id, owner_user_id),
+            )
         await self.db.commit()
 
     async def list_chunks(self, owner_user_id: str, file_ref: str) -> list[dict]:
@@ -70,13 +83,18 @@ class ReplicationService:
         복구 시 클라이언트가 어떤 청크를 어디서 받아야 하는지 알기 위해 사용한다.
         """
         cur = await self.db.execute(
-            "SELECT chunk_id, idx, size FROM chunks "
+            "SELECT chunk_id, idx, size, hash FROM chunks "
             "WHERE owner_user_id = ? AND file_ref = ? ORDER BY idx",
             (owner_user_id, file_ref),
         )
         rows = await cur.fetchall()
         return [
-            {"chunk_id": row["chunk_id"], "idx": row["idx"], "size": row["size"]}
+            {
+                "chunk_id": row["chunk_id"],
+                "idx": row["idx"],
+                "size": row["size"],
+                "hash": row["hash"],
+            }
             for row in rows
         ]
 

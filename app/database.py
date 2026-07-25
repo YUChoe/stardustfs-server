@@ -112,6 +112,9 @@ CREATE TABLE IF NOT EXISTS chunks (
     file_ref TEXT NOT NULL,
     idx INTEGER NOT NULL,
     size INTEGER NOT NULL,
+    -- 청크 암호문 내용 해시(SHA-256 hex). 소유자 클라이언트가 복구/재복제 시 검증해
+    -- 손상된 홀더를 배제한다. 서버는 불투명 문자열로만 다룬다(기존 행은 NULL).
+    hash TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -179,6 +182,14 @@ async def _migrate(db: aiosqlite.Connection) -> None:
             "DEFAULT 'ready'"
         )
         logger.info("Migration: added device_sources.state")
+
+    # chunks.hash: 청크 암호문 내용 해시(SHA-256 hex). 기존 행은 NULL로 남고,
+    # 다음 복제 때 소유자 클라이언트가 채운다(강제 백필 없음).
+    cursor = await db.execute("PRAGMA table_info(chunks)")
+    cols = {row[1] for row in await cursor.fetchall()}
+    if "hash" not in cols:
+        await db.execute("ALTER TABLE chunks ADD COLUMN hash TEXT")
+        logger.info("Migration: added chunks.hash")
 
 
 @asynccontextmanager

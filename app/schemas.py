@@ -297,6 +297,8 @@ class ChunkRegisterRequest(BaseModel):
     file_ref: str = Field(min_length=1)
     idx: int = Field(ge=0)
     size: int = Field(ge=0)
+    # 청크 암호문 내용 해시(SHA-256 hex). 구버전 클라이언트 호환을 위해 선택.
+    hash: str | None = None
 
 
 class ReplicaRequest(BaseModel):
@@ -320,6 +322,8 @@ class ChunkInfo(BaseModel):
     chunk_id: str
     idx: int
     size: int
+    # 내용 해시(SHA-256 hex). 레거시 청크는 None → 클라이언트가 검증을 생략한다.
+    hash: str | None = None
 
 
 class ReplicationPolicy(BaseModel):

@@ -128,9 +128,13 @@ JWT refresh 토큰.
 | file_ref | TEXT | NOT NULL | 불투명 파일 참조(경로 비노출) |
 | idx | INTEGER | NOT NULL | 파일 내 청크 인덱스 |
 | size | INTEGER | NOT NULL | 청크 크기(바이트) |
+| hash | TEXT | NULL 허용 | 청크 암호문 내용 해시(SHA-256 hex). 소유자가 복구/재복제 시 검증. 기존 행은 NULL |
 | created_at | TEXT | NOT NULL, 기본값 datetime('now') | 생성 시각 |
 
 인덱스: `idx_chunks_owner (owner_user_id)`, `idx_chunks_file (owner_user_id, file_ref)`
+
+`hash`는 암호문의 해시라 평문을 노출하지 않으며, 서버는 불투명 문자열로만 다룬다.
+기존 청크는 다음 복제 때 소유자 클라이언트가 채운다(강제 백필 없음).
 
 ### replicas (리플리케이션)
 청크별 홀더(복제본 보관 디바이스) 매핑.

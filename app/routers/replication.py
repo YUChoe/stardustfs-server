@@ -80,7 +80,8 @@ async def register_chunk(
     """청크를 등록한다(소유자 기준)."""
     service = ReplicationService(db)
     await service.register_chunk(
-        current_user["id"], body.chunk_id, body.file_ref, body.idx, body.size
+        current_user["id"], body.chunk_id, body.file_ref, body.idx, body.size,
+        chunk_hash=body.hash,
     )
     return {"status": "ok"}
 
@@ -95,7 +96,10 @@ async def list_chunks(
     service = ReplicationService(db)
     rows = await service.list_chunks(current_user["id"], file_ref)
     return [
-        ChunkInfo(chunk_id=r["chunk_id"], idx=r["idx"], size=r["size"])
+        ChunkInfo(
+            chunk_id=r["chunk_id"], idx=r["idx"], size=r["size"],
+            hash=r.get("hash"),
+        )
         for r in rows
     ]
 

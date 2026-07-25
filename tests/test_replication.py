@@ -226,3 +226,157 @@ async def test_replica_record_is_idempotent_for_hosted_bytes(client: AsyncClient
         "/replication/placement", json={"size": 401, "count": 3}, headers=_h(a)
     )
     assert all(h["device_id"] != dev_b for h in r.json()["holders"])
+
+
+# --- 청크 무결성 해시 (chunks.hash) ---
+
+_HASH_A = "a" * 64
+_HASH_B = "b" * 64
+
+
+@pytest.mark.asyncio
+async def test_chunk_hash_round_trip(client: AsyncClient):
+    """등록한 청크 해시가 목록 조회 응답에 그대로 실려 온다."""
+    a = await _token(client, "rep-hash-rt@example.com")
+    r = await client.post(
+        "/replication/chunks",
+        json={"chunk_id": "ch-h1", "file_ref": "fr-h1", "idx": 0,
+              "size": 100, "hash": _HASH_A},
+        headers=_h(a),
+    )
+    assert r.status_code == 200
+
+    r = await client.get("/replication/chunks/fr-h1", headers=_h(a))
+    assert r.status_code == 200
+    chunks = r.json()
+    assert len(chunks) == 1
+    assert chunks[0]["chunk_id"] == "ch-h1"
+    assert chunks[0]["hash"] == _HASH_A
+
+
+@pytest.mark.asyncio
+async def test_chunk_without_hash_is_null(client: AsyncClient):
+    """hash 없이 등록하면(구버전 클라이언트) None으로 조회된다."""
+    a = await _token(client, "rep-hash-null@example.com")
+    r = await client.post(
+        "/replication/chunks",
+        json={"chunk_id": "ch-h2", "file_ref": "fr-h2", "idx": 0, "size": 10},
+        headers=_h(a),
+    )
+    assert r.status_code == 200
+
+    r = await client.get("/replication/chunks/fr-h2", headers=_h(a))
+    assert r.json()[0]["hash"] is None
+
+
+@pytest.mark.asyncio
+async def test_chunk_hash_backfills_legacy_row(client: AsyncClient):
+    """hash 없이 등록된 기존 청크를 재등록하면 해시가 채워진다."""
+    a = await _token(client, "rep-hash-backfill@example.com")
+    await client.post(
+        "/replication/chunks",
+        json={"chunk_id": "ch-h3", "file_ref": "fr-h3", "idx": 0, "size": 10},
+        headers=_h(a),
+    )
+    # 같은 chunk_id로 해시를 포함해 재등록(재복제 시나리오)
+    await client.post(
+        "/replication/chunks",
+        json={"chunk_id": "ch-h3", "file_ref": "fr-h3", "idx": 0,
+              "size": 10, "hash": _HASH_A},
+        headers=_h(a),
+    )
+    r = await client.get("/replication/chunks/fr-h3", headers=_h(a))
+    assert r.json()[0]["hash"] == _HASH_A
+
+
+@pytest.mark.asyncio
+async def test_chunk_hash_updates_on_content_change(client: AsyncClient):
+    """내용이 바뀐 청크를 재등록하면 해시가 새 값으로 갱신된다."""
+    a = await _token(client, "rep-hash-update@example.com")
+    for chunk_hash in (_HASH_A, _HASH_B):
+        await client.post(
+            "/replication/chunks",
+            json={"chunk_id": "ch-h4", "file_ref": "fr-h4", "idx": 0,
+                  "size": 10, "hash": chunk_hash},
+            headers=_h(a),
+        )
+    r = await client.get("/replication/chunks/fr-h4", headers=_h(a))
+    assert r.json()[0]["hash"] == _HASH_B
+
+
+@pytest.mark.asyncio
+async def test_chunk_hash_not_updatable_by_other_user(client: AsyncClient):
+    """다른 사용자는 같은 chunk_id로 해시를 덮어쓸 수 없다."""
+    a = await _token(client, "rep-hash-owner@example.com")
+    b = await _token(client, "rep-hash-attacker@example.com")
+    await client.post(
+        "/replication/chunks",
+        json={"chunk_id": "ch-h5", "file_ref": "fr-h5", "idx": 0,
+              "size": 10, "hash": _HASH_A},
+        headers=_h(a),
+    )
+    # 타 사용자가 같은 chunk_id로 등록 시도(소유자 행은 불변이어야 함)
+    await client.post(
+        "/replication/chunks",
+        json={"chunk_id": "ch-h5", "file_ref": "fr-h5", "idx": 0,
+              "size": 10, "hash": _HASH_B},
+        headers=_h(b),
+    )
+    r = await client.get("/replication/chunks/fr-h5", headers=_h(a))
+    assert r.json()[0]["hash"] == _HASH_A
+
+
+@pytest.mark.asyncio
+async def test_hash_migration_is_idempotent(client: AsyncClient, db):
+    """chunks.hash 마이그레이션은 여러 번 호출해도 안전하다(멱등).
+
+    SCHEMA_SQL로 이미 hash가 있는 DB에 _migrate를 반복 적용해도 컬럼이 중복되지
+    않고 기존 데이터가 보존된다.
+    """
+    from app.database import _migrate
+
+    a = await _token(client, "rep-hash-migrate@example.com")
+    await client.post(
+        "/replication/chunks",
+        json={"chunk_id": "ch-h6", "file_ref": "fr-h6", "idx": 0,
+              "size": 10, "hash": _HASH_A},
+        headers=_h(a),
+    )
+
+    await _migrate(db)
+    await _migrate(db)
+    cur = await db.execute("PRAGMA table_info(chunks)")
+    cols = [row[1] for row in await cur.fetchall()]
+    assert cols.count("hash") == 1
+
+    r = await client.get("/replication/chunks/fr-h6", headers=_h(a))
+    assert r.json()[0]["hash"] == _HASH_A
+
+
+@pytest.mark.asyncio
+async def test_hash_migration_adds_column_to_legacy_table(db):
+    """hash 컬럼이 없는 레거시 chunks 테이블에 _migrate가 컬럼을 추가한다."""
+    from app.database import _migrate
+
+    # 레거시 스키마 재현: hash 없는 chunks 테이블
+    await db.execute("DROP TABLE chunks")
+    await db.execute(
+        "CREATE TABLE chunks ("
+        "chunk_id TEXT PRIMARY KEY, owner_user_id TEXT NOT NULL, "
+        "file_ref TEXT NOT NULL, idx INTEGER NOT NULL, size INTEGER NOT NULL, "
+        "created_at TEXT NOT NULL DEFAULT (datetime('now')))"
+    )
+    await db.execute(
+        "INSERT INTO chunks (chunk_id, owner_user_id, file_ref, idx, size) "
+        "VALUES ('legacy', 'u1', 'fr', 0, 10)"
+    )
+    await db.commit()
+
+    await _migrate(db)
+
+    cur = await db.execute("PRAGMA table_info(chunks)")
+    cols = [row[1] for row in await cur.fetchall()]
+    assert "hash" in cols
+    # 기존 행은 보존되고 hash는 NULL
+    cur = await db.execute("SELECT hash FROM chunks WHERE chunk_id = 'legacy'")
+    assert (await cur.fetchone())["hash"] is None

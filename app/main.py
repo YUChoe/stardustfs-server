@@ -13,7 +13,7 @@ from fastapi.staticfiles import StaticFiles
 from app.database import init_db
 from app.exceptions import StardustException
 from app.routers import (
-    auth, devices, network, pages, relay, replication, routing, shares, sync,
+    auth, devices, pages, relay, replication, routing, shares, sync,
 )
 
 
@@ -99,7 +99,7 @@ app.include_router(auth.router)
 app.include_router(devices.router)
 app.include_router(sync.router)
 app.include_router(routing.router)
-app.include_router(network.router)
+
 app.include_router(relay.router)
 app.include_router(shares.router)
 app.include_router(replication.router)

@@ -101,8 +101,12 @@ CREATE INDEX IF NOT EXISTS idx_shares_owner ON shares(owner_user_id);
 -- 청크 내용/키는 저장하지 않고 위치/크기/회계 메타데이터만 보관)
 CREATE TABLE IF NOT EXISTS hosting (
     device_id TEXT PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,
+    -- provided_bytes: 폐기 예정(클라이언트 신고값). quota_bytes로 대체된다.
     provided_bytes INTEGER NOT NULL DEFAULT 0,
     hosted_bytes INTEGER NOT NULL DEFAULT 0,
+    -- quota_bytes: 서버가 정하는 이 기기의 호스팅 상한.
+    -- NULL = 미지정(서버 기본 할당량 적용), 0 = 호스팅 금지.
+    quota_bytes INTEGER,
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -190,6 +194,14 @@ async def _migrate(db: aiosqlite.Connection) -> None:
     if "hash" not in cols:
         await db.execute("ALTER TABLE chunks ADD COLUMN hash TEXT")
         logger.info("Migration: added chunks.hash")
+
+    # hosting.quota_bytes: 서버가 정하는 기기별 호스팅 상한(프로비저닝).
+    # NULL=미지정(기본 할당량), 0=호스팅 금지. 제공 용량 비율 예약 방식을 대체한다.
+    cursor = await db.execute("PRAGMA table_info(hosting)")
+    cols = {row[1] for row in await cursor.fetchall()}
+    if "quota_bytes" not in cols:
+        await db.execute("ALTER TABLE hosting ADD COLUMN quota_bytes INTEGER")
+        logger.info("Migration: added hosting.quota_bytes")
 
 
 @asynccontextmanager

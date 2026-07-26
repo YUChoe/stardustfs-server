@@ -34,8 +34,11 @@ async def test_policy_returns_defaults(client: AsyncClient):
     r = await client.get("/replication/policy", headers=_h(a))
     assert r.status_code == 200
     body = r.json()
-    assert body["reciprocity_fraction"] == 0.5
-    assert body["min_replicas"] == 1
+    assert body["reciprocity_fraction"] == 0.5   # 폐기 예정(구버전 호환)
+    assert body["min_replicas"] == 1              # 폐기 예정(구버전 호환)
+    # 목표 카피 수와 호스팅 상한(프로비저닝)
+    assert body["target_copies"] == 3
+    assert body["hosting_quota_bytes"] > 0
     # 프로비저닝 스위치는 기본 허용
     assert body["p2p_enabled"] is True
     assert body["hosting_enabled"] is True
@@ -154,33 +157,26 @@ async def test_replica_requires_owned_chunk(client: AsyncClient):
 
 
 @pytest.mark.asyncio
-async def test_placement_respects_capacity_and_reciprocity(client: AsyncClient):
+async def test_placement_respects_quota_and_exclude(client: AsyncClient, db):
+    """배치는 서버 할당량(quota - hosted)과 exclude를 따른다.
+
+    제공 용량 비율(RECIPROCITY_FRACTION)은 폐기됐다 — 상한은 서버가 정한다.
+    """
+    from app.services.replication_service import ReplicationService
+
     a = await _token(client, "rep-e@example.com")
     b = await _token(client, "rep-f@example.com")
     dev_b = await _device(client, b, "host-b")
+    service = ReplicationService(db)
 
-    # 용량 미신고 → 후보 없음
-    r = await client.post(
-        "/replication/placement", json={"size": 10, "count": 3}, headers=_h(a)
-    )
-    assert r.json()["holders"] == []
-
-    # B가 provided=100 신고 → 가용 50(=0.5*100)
-    r = await client.post(
-        "/replication/hosting",
-        json={"device_id": dev_b, "provided_bytes": 100},
-        headers=_h(b),
-    )
-    assert r.status_code == 200
-
-    # size 40 → 50 >= 40 → 후보 포함
+    # 할당량 50 → size 40이면 후보
+    await service.set_hosting_quota(dev_b, 50)
     r = await client.post(
         "/replication/placement", json={"size": 40, "count": 3}, headers=_h(a)
     )
-    holders = r.json()["holders"]
-    assert any(h["device_id"] == dev_b for h in holders)
+    assert any(h["device_id"] == dev_b for h in r.json()["holders"])
 
-    # size 60 → 50 < 60 → 상호 보관 한도 초과로 제외
+    # size 60 → 50 < 60 → 할당량 초과로 제외
     r = await client.post(
         "/replication/placement", json={"size": 60, "count": 3}, headers=_h(a)
     )
@@ -195,12 +191,25 @@ async def test_placement_respects_capacity_and_reciprocity(client: AsyncClient):
 
 
 @pytest.mark.asyncio
-async def test_non_providing_device_never_placed(client: AsyncClient):
-    """상호 보관 미충족(제공 용량 미신고) device는 신규 배치 후보에서 제외된다(6.3)."""
+async def test_zero_quota_device_never_placed(client: AsyncClient, db):
+    """할당량 0(호스팅 금지)인 device는 배치 후보에서 제외된다.
+
+    NULL(미지정)은 서버 기본 할당량이 적용되어 후보가 되고, 0만 금지를 뜻한다.
+    """
+    from app.services.replication_service import ReplicationService
+
     a = await _token(client, "rep-m@example.com")
     b = await _token(client, "rep-n@example.com")
-    # B 디바이스는 온라인이지만 provided_bytes를 신고하지 않음
     dev_b = await _device(client, b, "host-b")
+
+    # 미지정(NULL) 상태에서는 후보가 된다
+    r = await client.post(
+        "/replication/placement", json={"size": 1, "count": 3}, headers=_h(a)
+    )
+    assert any(h["device_id"] == dev_b for h in r.json()["holders"])
+
+    # 0으로 지정하면 호스팅 금지 → 후보에서 빠진다
+    await ReplicationService(db).set_hosting_quota(dev_b, 0)
     r = await client.post(
         "/replication/placement", json={"size": 1, "count": 3}, headers=_h(a)
     )
@@ -221,14 +230,16 @@ async def test_set_hosting_requires_own_device(client: AsyncClient):
 
 
 @pytest.mark.asyncio
-async def test_replica_record_is_idempotent_for_hosted_bytes(client: AsyncClient):
+async def test_replica_record_is_idempotent_for_hosted_bytes(
+    client: AsyncClient, db
+):
+    from app.services.replication_service import ReplicationService
+
     a = await _token(client, "rep-i@example.com")
     b = await _token(client, "rep-j@example.com")
     dev_b = await _device(client, b, "host-b")
-    await client.post(
-        "/replication/hosting",
-        json={"device_id": dev_b, "provided_bytes": 1000}, headers=_h(b),
-    )
+    # 할당량 500 → 100바이트 청크 1개 보관 후 가용 400
+    await ReplicationService(db).set_hosting_quota(dev_b, 500)
     await client.post(
         "/replication/chunks",
         json={"chunk_id": "cidem", "file_ref": "f", "idx": 0, "size": 100},
@@ -241,7 +252,7 @@ async def test_replica_record_is_idempotent_for_hosted_bytes(client: AsyncClient
             json={"chunk_id": "cidem", "holder_device_id": dev_b}, headers=_h(a),
         )
         assert r.status_code == 200
-    # size 가용: 0.5*1000 - 100(1회만) = 400 >= 400 이어야 후보 포함
+    # 가용: 500 - 100(1회만) = 400 >= 400 이어야 후보 포함
     r = await client.post(
         "/replication/placement", json={"size": 400, "count": 3}, headers=_h(a)
     )
@@ -405,3 +416,75 @@ async def test_hash_migration_adds_column_to_legacy_table(db):
     # 기존 행은 보존되고 hash는 NULL
     cur = await db.execute("SELECT hash FROM chunks WHERE chunk_id = 'legacy'")
     assert (await cur.fetchone())["hash"] is None
+
+
+# --- 호스팅 상한 프로비저닝 (스펙 chunk-copy-policy Phase 1) ---
+
+@pytest.mark.asyncio
+async def test_policy_returns_device_quota(client: AsyncClient, db):
+    """device_id를 주면 그 기기에 기록된 할당량을 돌려준다."""
+    from app.services.replication_service import ReplicationService
+
+    a = await _token(client, "quota-dev@example.com")
+    dev = await _device(client, a, "quota-host")
+    await ReplicationService(db).set_hosting_quota(dev, 12345678)
+
+    r = await client.get(
+        "/replication/policy", params={"device_id": dev}, headers=_h(a)
+    )
+    assert r.status_code == 200
+    assert r.json()["hosting_quota_bytes"] == 12345678
+
+
+@pytest.mark.asyncio
+async def test_policy_falls_back_to_default_quota(client: AsyncClient):
+    """할당량이 지정되지 않은 기기는 서버 기본값을 받는다."""
+    from app.config import get_settings
+
+    a = await _token(client, "quota-default@example.com")
+    dev = await _device(client, a, "quota-default-host")
+
+    r = await client.get(
+        "/replication/policy", params={"device_id": dev}, headers=_h(a)
+    )
+    expected = get_settings().replication_default_hosting_quota_bytes
+    assert r.json()["hosting_quota_bytes"] == expected
+
+
+@pytest.mark.asyncio
+async def test_placement_uses_quota_without_reciprocity(client: AsyncClient):
+    """배치 가용량이 quota - hosted로 계산된다(제공 용량 비율 미사용).
+
+    provided_bytes를 신고하지 않아도 기본 할당량으로 후보가 된다 — 예전에는
+    provided_bytes*0.5가 0이라 후보에서 빠졌다.
+    """
+    owner = await _token(client, "place-owner@example.com")
+    holder = await _token(client, "place-holder@example.com")
+    holder_dev = await _device(client, holder, "place-holder-dev")
+
+    r = await client.post(
+        "/replication/placement",
+        json={"size": 4 * 1024 * 1024, "count": 3, "exclude": []},
+        headers=_h(owner),
+    )
+    assert r.status_code == 200
+    assert holder_dev in [h["device_id"] for h in r.json()["holders"]]
+
+
+@pytest.mark.asyncio
+async def test_placement_excludes_device_over_quota(client: AsyncClient, db):
+    """할당량을 다 쓴 기기는 후보에서 빠진다."""
+    from app.services.replication_service import ReplicationService
+
+    owner = await _token(client, "place-full-owner@example.com")
+    holder = await _token(client, "place-full@example.com")
+    holder_dev = await _device(client, holder, "place-full-dev")
+
+    await ReplicationService(db).set_hosting_quota(holder_dev, 1024)  # 1KB만
+
+    r = await client.post(
+        "/replication/placement",
+        json={"size": 4 * 1024 * 1024, "count": 3, "exclude": []},
+        headers=_h(owner),
+    )
+    assert holder_dev not in [h["device_id"] for h in r.json()["holders"]]

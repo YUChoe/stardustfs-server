@@ -337,3 +337,7 @@ class ReplicationPolicy(BaseModel):
     min_replicas: int
     p2p_enabled: bool = True       # 피어 서빙 허용(끄면 내 기기 간 접근도 막힘)
     hosting_enabled: bool = True   # 타 사용자 청크 보관 허용
+    # 목표 카피 수: 각 청크를 서로 다른 위치 몇 곳에 둘지(카피 간 우열 없음).
+    target_copies: int = 3
+    # 이 기기의 호스팅 상한(바이트). device_id 없이 조회하면 기본 할당량이 온다.
+    hosting_quota_bytes: int = 0

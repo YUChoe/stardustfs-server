@@ -44,8 +44,15 @@ class Settings(BaseSettings):
     rendezvous_port: int = 9091
 
     # 리플리케이션 정책 (클라이언트가 /replication/policy로 내려받음)
-    replication_reciprocity_fraction: float = 0.5  # 제공 용량 중 타인 보관 허용 비율
-    replication_min_replicas: int = 1              # 목표 복제본 수(원본 외 추가 사본)
+    # 목표 카피 수: 각 청크를 서로 다른 위치 몇 곳에 둘지. 카피 간 우열이 없으므로
+    # "원본 외 추가 사본"이 아니라 총 위치 수다(스펙 chunk-copy-policy).
+    replication_target_copies: int = 3
+    # 기기별 호스팅 할당량 기본값(바이트). 서버 프로비저닝이 hosting.quota_bytes에
+    # 기기별 값을 기록하면 그것이 우선한다. 제공 용량의 일정 비율을 예약하는 방식은
+    # 폐기했다 — 상한은 서버가 정하고, 실제 저장은 스토리지 소스 공간이 한계다.
+    replication_default_hosting_quota_bytes: int = 100 * 1024 * 1024 * 1024
+    replication_reciprocity_fraction: float = 0.5  # (폐기 예정) 구버전 클라이언트 호환
+    replication_min_replicas: int = 1              # (폐기 예정) 구버전 클라이언트 호환
     # 프로비저닝: 클라이언트가 정책으로 내려받는 기능 스위치(기본 허용).
     # p2p_enabled=False는 피어 서빙 자체를 끄므로 내 다른 기기의 파일 접근도 막힌다.
     # 엔터프라이즈(자체 풀 격리)는 보통 p2p는 켜고 hosting만 끈다.

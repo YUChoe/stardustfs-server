@@ -19,8 +19,13 @@ RECIPROCITY_FRACTION = 0.5
 
 
 def _reciprocity_fraction() -> float:
-    """현재 상호 보관 비율(서버 설정값). placement와 /replication/policy가 공유한다."""
+    """(폐기 예정) 상호 보관 비율. 구버전 클라이언트 응답에만 남긴다."""
     return get_settings().replication_reciprocity_fraction
+
+
+def _default_quota() -> int:
+    """기기별 할당량이 지정되지 않았을 때 쓰는 기본 호스팅 상한(바이트)."""
+    return get_settings().replication_default_hosting_quota_bytes
 
 
 class ReplicationService:
@@ -28,6 +33,31 @@ class ReplicationService:
         self.db = db
 
     # --- 상호 보관 회계 ---
+
+    async def get_hosting_quota(self, device_id: str) -> int:
+        """이 기기의 호스팅 상한(바이트).
+
+        `quota_bytes`가 NULL(미지정)이면 서버 기본 할당량, 0이면 호스팅 금지다.
+        서버 프로비저닝이 값을 넣으면 그것이 우선한다.
+        """
+        cur = await self.db.execute(
+            "SELECT quota_bytes FROM hosting WHERE device_id = ?", (device_id,)
+        )
+        row = await cur.fetchone()
+        if row is None or row["quota_bytes"] is None:
+            return _default_quota()
+        return int(row["quota_bytes"])
+
+    async def set_hosting_quota(self, device_id: str, quota_bytes: int) -> None:
+        """기기별 호스팅 상한을 기록한다(운영/프로비저닝 경로)."""
+        await self.db.execute(
+            "INSERT INTO hosting (device_id, quota_bytes, updated_at) "
+            "VALUES (?, ?, datetime('now')) "
+            "ON CONFLICT(device_id) DO UPDATE SET "
+            "quota_bytes = excluded.quota_bytes, updated_at = datetime('now')",
+            (device_id, quota_bytes),
+        )
+        await self.db.commit()
 
     async def set_provided_bytes(
         self, user_id: str, device_id: str, provided_bytes: int
@@ -188,26 +218,32 @@ class ReplicationService:
     async def placement(
         self, user_id: str, size: int, count: int, exclude: list[str]
     ) -> list[dict]:
-        """용량·온라인·상호 보관을 고려해 ≤count개 홀더 후보를 선정한다.
+        """용량·온라인을 고려해 ≤count개 홀더 후보를 선정한다.
 
-        가용 = provided_bytes*RECIPROCITY_FRACTION - hosted_bytes ≥ size 인 온라인
-        디바이스 중 가용량 큰 순. exclude된 device_id는 제외.
+        가용 = quota_bytes - hosted_bytes ≥ size 인 온라인 디바이스 중 가용량 큰 순.
+        quota_bytes가 0(미지정)이면 서버 기본 할당량을 쓴다. 제공 용량의 비율을
+        예약하던 방식은 폐기했다 — 상한은 서버가 정한다.
+
+        exclude된 device_id는 제외.
         """
         placeholders = ",".join("?" for _ in exclude) if exclude else ""
         exclude_clause = f"AND d.id NOT IN ({placeholders})" if exclude else ""
+        # quota_bytes가 NULL(미지정)이면 기본 할당량으로 대체한다. 0은 호스팅 금지라
+        # 가용량이 음수가 되어 후보에서 빠진다.
+        avail_expr = (
+            "(CASE WHEN h.quota_bytes IS NULL THEN ? ELSE h.quota_bytes END "
+            "- COALESCE(h.hosted_bytes,0))"
+        )
         sql = (
-            "SELECT d.id, d.connection_address, "
-            "(COALESCE(h.provided_bytes,0) * ? - COALESCE(h.hosted_bytes,0)) "
-            "AS avail "
+            f"SELECT d.id, d.connection_address, {avail_expr} AS avail "
             "FROM devices d LEFT JOIN hosting h ON h.device_id = d.id "
             "WHERE d.is_online = 1 "
             f"{exclude_clause} "
-            "AND (COALESCE(h.provided_bytes,0) * ? - COALESCE(h.hosted_bytes,0)) "
-            ">= ? "
+            f"AND {avail_expr} >= ? "
             "ORDER BY avail DESC LIMIT ?"
         )
-        fraction = _reciprocity_fraction()
-        params: list = [fraction, *exclude, fraction, size, count]
+        default_quota = _default_quota()
+        params: list = [default_quota, *exclude, default_quota, size, count]
         cur = await self.db.execute(sql, tuple(params))
         rows = await cur.fetchall()
         return [

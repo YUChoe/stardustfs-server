@@ -28,17 +28,31 @@ router = APIRouter(prefix="/replication", tags=["replication"])
 
 
 @router.get("/policy", response_model=ReplicationPolicy)
-async def get_policy(current_user: dict = Depends(get_current_user)):
+async def get_policy(
+    device_id: str | None = None,
+    current_user: dict = Depends(get_current_user),
+    db: aiosqlite.Connection = Depends(get_db),
+):
     """리플리케이션·전송 정책을 반환한다(프로비저닝).
 
-    상호 보관 비율·목표 복제본 수 + 기능 스위치(p2p_enabled, hosting_enabled).
+    목표 카피 수 + 이 기기의 호스팅 상한 + 기능 스위치(p2p_enabled, hosting_enabled).
+    device_id를 주면 그 기기의 할당량을, 없으면 서버 기본 할당량을 돌려준다
+    (구버전 클라이언트 호환). reciprocity_fraction/min_replicas는 폐기 예정 필드로
+    남겨 둔다.
     """
     settings = get_settings()
+    service = ReplicationService(db)
+    if device_id:
+        quota = await service.get_hosting_quota(device_id)
+    else:
+        quota = settings.replication_default_hosting_quota_bytes
     return ReplicationPolicy(
         reciprocity_fraction=settings.replication_reciprocity_fraction,
         min_replicas=settings.replication_min_replicas,
         p2p_enabled=settings.policy_p2p_enabled,
         hosting_enabled=settings.replication_hosting_enabled,
+        target_copies=settings.replication_target_copies,
+        hosting_quota_bytes=quota,
     )
 
 

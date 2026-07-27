@@ -62,10 +62,10 @@ async def set_hosting(
     current_user: dict = Depends(get_current_user),
     db: aiosqlite.Connection = Depends(get_db),
 ):
-    """내 디바이스의 제공 용량을 신고한다."""
+    """내 디바이스의 실제 호스팅 사용량을 보고한다(회계 정렬)."""
     service = ReplicationService(db)
-    ok = await service.set_provided_bytes(
-        current_user["id"], body.device_id, body.provided_bytes
+    ok = await service.set_hosted_usage(
+        current_user["id"], body.device_id, body.hosted_bytes
     )
     if not ok:
         raise HTTPException(status_code=404, detail="device not found")
@@ -78,10 +78,15 @@ async def placement(
     current_user: dict = Depends(get_current_user),
     db: aiosqlite.Connection = Depends(get_db),
 ):
-    """청크 복제 배치 후보(≤count)를 반환한다."""
+    """카피 배치 후보(≤count)를 반환한다.
+
+    exclude_locations에 이미 카피가 있는 (device_id, source_id)를 주면 남은 소스가
+    없는 기기를 후보에서 뺀다.
+    """
     service = ReplicationService(db)
     holders = await service.placement(
-        current_user["id"], body.size, body.count, body.exclude
+        current_user["id"], body.size, body.count, body.exclude,
+        exclude_locations=[tuple(loc) for loc in body.exclude_locations],
     )
     return PlacementResponse(holders=[
         HolderInfo(device_id=h["device_id"],
@@ -129,15 +134,37 @@ async def record_replica(
     current_user: dict = Depends(get_current_user),
     db: aiosqlite.Connection = Depends(get_db),
 ):
-    """복제본 저장을 확정한다(홀더 등록)."""
+    """카피 위치를 등록한다(기기+소스 단위 멱등)."""
     service = ReplicationService(db)
     ok = await service.record_replica(
-        current_user["id"], body.chunk_id, body.holder_device_id
+        current_user["id"], body.chunk_id, body.holder_device_id,
+        body.source_id,
     )
     if not ok:
         raise HTTPException(
             status_code=404, detail="chunk not owned or holder not found"
         )
+    return {"status": "ok"}
+
+
+@router.delete("/replicas", status_code=status.HTTP_200_OK)
+async def remove_replica(
+    body: ReplicaRequest,
+    current_user: dict = Depends(get_current_user),
+    db: aiosqlite.Connection = Depends(get_db),
+):
+    """카피 위치 등록을 해제한다(이전 완료 후 원래 위치 정리).
+
+    source_id를 주면 그 위치만, 빈 문자열이면 그 기기의 그 위치(source_id='')만
+    지운다. 소유자 본인 청크에 대해서만 허용한다.
+    """
+    service = ReplicationService(db)
+    ok = await service.remove_replica(
+        current_user["id"], body.chunk_id, body.holder_device_id,
+        body.source_id,
+    )
+    if not ok:
+        raise HTTPException(status_code=404, detail="chunk not owned")
     return {"status": "ok"}
 
 
@@ -147,12 +174,13 @@ async def list_replicas(
     current_user: dict = Depends(get_current_user),
     db: aiosqlite.Connection = Depends(get_db),
 ):
-    """청크의 홀더 목록(온라인/주소)을 반환한다(복구용)."""
+    """청크의 카피 위치 목록(기기+소스, 온라인/주소)을 반환한다(복구용)."""
     service = ReplicationService(db)
     rows = await service.list_replicas(chunk_id)
     return [
         HolderInfo(
-            device_id=r["device_id"], status=r["status"],
+            device_id=r["device_id"], source_id=r.get("source_id", ""),
+            status=r["status"],
             is_online=r["is_online"], connection_address=r["connection_address"],
         )
         for r in rows
@@ -165,6 +193,6 @@ async def chunk_health(
     current_user: dict = Depends(get_current_user),
     db: aiosqlite.Connection = Depends(get_db),
 ):
-    """청크 복제 건강성(전체/온라인 복제 수)."""
+    """청크 카피 수와 위치 분포(카피 수 / 서로 다른 기기 수)."""
     service = ReplicationService(db)
     return HealthResponse(**await service.health(chunk_id))

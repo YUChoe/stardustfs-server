@@ -19,6 +19,12 @@ def _h(token: str) -> dict:
     return {"Authorization": f"Bearer {token}"}
 
 
+async def _user_id(db, email: str) -> str:
+    """이메일로 user_id를 얻는다(서비스 직접 호출 테스트용)."""
+    cur = await db.execute("SELECT id FROM users WHERE email = ?", (email,))
+    return (await cur.fetchone())["id"]
+
+
 async def _device(client: AsyncClient, token: str, name: str) -> str:
     resp = await client.post(
         "/devices",
@@ -102,9 +108,12 @@ async def test_register_chunk_and_replica_and_list(client: AsyncClient):
     assert holders[0]["device_id"] == dev_b
     assert holders[0]["is_online"] is True
 
-    # 건강성
+    # 건강성: 카피 수 1, 서로 다른 기기 수 1
     r = await client.get("/replication/health/c1", headers=_h(a))
-    assert r.json() == {"chunk_id": "c1", "total": 1, "online": 1}
+    assert r.json() == {
+        "chunk_id": "c1", "total": 1, "online": 1,
+        "devices": 1, "online_devices": 1,
+    }
 
 
 @pytest.mark.asyncio
@@ -221,12 +230,48 @@ async def test_set_hosting_requires_own_device(client: AsyncClient):
     a = await _token(client, "rep-g@example.com")
     b = await _token(client, "rep-h@example.com")
     dev_b = await _device(client, b, "host-b")
-    # A가 B의 디바이스 용량 신고 시도 → 404
+    # A가 B의 디바이스 사용량 보고 시도 → 404
     r = await client.post(
         "/replication/hosting",
-        json={"device_id": dev_b, "provided_bytes": 100}, headers=_h(a),
+        json={"device_id": dev_b, "hosted_bytes": 100}, headers=_h(a),
     )
     assert r.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_usage_report_reconciles_hosted_bytes(client: AsyncClient, db):
+    """보관 기기가 보고한 실측 사용량으로 hosted_bytes 회계를 정렬한다.
+
+    홀더가 청크를 직접 지우면 증감 회계가 실제보다 크게 남는다. 보고값을 채택해
+    배치 가용량(상한 − 사용량)이 실제를 반영하게 한다.
+    """
+    from app.services.replication_service import ReplicationService
+
+    a = await _token(client, "rep-usage@example.com")
+    dev = await _device(client, a, "host-usage")
+    service = ReplicationService(db)
+    await service.set_hosting_quota(dev, 1000)
+    # 회계를 인위적으로 900으로 만든 뒤(가용 100), 실측 100을 보고 → 가용 900.
+    await client.post(
+        "/replication/chunks",
+        json={"chunk_id": "cusage", "file_ref": "f", "idx": 0, "size": 900},
+        headers=_h(a),
+    )
+    await client.post(
+        "/replication/replicas",
+        json={"chunk_id": "cusage", "holder_device_id": dev}, headers=_h(a),
+    )
+    r = await client.post(
+        "/replication/hosting",
+        json={"device_id": dev, "hosted_bytes": 100, "total_bytes": 10_000},
+        headers=_h(a),
+    )
+    assert r.status_code == 200
+    cur = await db.execute(
+        "SELECT hosted_bytes FROM hosting WHERE device_id = ?", (dev,)
+    )
+    row = await cur.fetchone()
+    assert row["hosted_bytes"] == 100
 
 
 @pytest.mark.asyncio
@@ -488,3 +533,177 @@ async def test_placement_excludes_device_over_quota(client: AsyncClient, db):
         headers=_h(owner),
     )
     assert holder_dev not in [h["device_id"] for h in r.json()["holders"]]
+
+
+# --- 카피 위치(기기+소스) 레지스트리 (스펙 chunk-copy-policy Phase 2) ---
+
+@pytest.mark.asyncio
+async def test_replica_is_idempotent_per_location(client: AsyncClient, db):
+    """같은 기기의 서로 다른 소스는 별개 카피 위치로 센다(같은 위치는 멱등)."""
+    from app.services.replication_service import ReplicationService
+
+    a = await _token(client, "loc-owner@example.com")
+    b = await _token(client, "loc-holder@example.com")
+    dev = await _device(client, b, "loc-holder-dev")
+    await ReplicationService(db).set_hosting_quota(dev, 10_000)
+    await client.post(
+        "/replication/chunks",
+        json={"chunk_id": "cloc", "file_ref": "f", "idx": 0, "size": 100},
+        headers=_h(a),
+    )
+    for source_id, expect in (("s1", 1), ("s1", 1), ("s2", 2)):
+        r = await client.post(
+            "/replication/replicas",
+            json={"chunk_id": "cloc", "holder_device_id": dev,
+                  "source_id": source_id},
+            headers=_h(a),
+        )
+        assert r.status_code == 200
+        health = await client.get("/replication/health/cloc", headers=_h(a))
+        assert health.json()["total"] == expect
+
+    # 카피 2개가 한 기기에 몰린 상태 → 카피 수 2, 기기 수 1(Property 6)
+    body = (await client.get("/replication/health/cloc", headers=_h(a))).json()
+    assert body["total"] == 2
+    assert body["devices"] == 1
+    assert body["online_devices"] == 1
+    # 위치별 회계: 카피 2개 → hosted_bytes 200
+    cur = await db.execute(
+        "SELECT hosted_bytes FROM hosting WHERE device_id = ?", (dev,)
+    )
+    assert (await cur.fetchone())["hosted_bytes"] == 200
+
+    # 목록에 소스가 실려 온다
+    holders = (
+        await client.get("/replication/replicas/cloc", headers=_h(a))
+    ).json()
+    assert sorted(h["source_id"] for h in holders) == ["s1", "s2"]
+
+
+@pytest.mark.asyncio
+async def test_remove_replica_targets_one_location(client: AsyncClient, db):
+    """source_id를 주면 그 위치만 지운다(나머지 카피는 남는다)."""
+    from app.services.replication_service import ReplicationService
+
+    a = await _token(client, "rmloc-owner@example.com")
+    b = await _token(client, "rmloc-holder@example.com")
+    dev = await _device(client, b, "rmloc-holder-dev")
+    service = ReplicationService(db)
+    await service.set_hosting_quota(dev, 10_000)
+    await client.post(
+        "/replication/chunks",
+        json={"chunk_id": "crm", "file_ref": "f", "idx": 0, "size": 100},
+        headers=_h(a),
+    )
+    owner_id = await _user_id(db, "rmloc-owner@example.com")
+    for source_id in ("s1", "s2"):
+        await service.record_replica(owner_id, "crm", dev, source_id)
+    assert await service.remove_replica(owner_id, "crm", dev, "s1") is True
+    holders = await service.list_replicas("crm")
+    assert [h["source_id"] for h in holders] == ["s2"]
+    cur = await db.execute(
+        "SELECT hosted_bytes FROM hosting WHERE device_id = ?", (dev,)
+    )
+    assert (await cur.fetchone())["hosted_bytes"] == 100
+
+
+@pytest.mark.asyncio
+async def test_placement_excludes_device_with_no_free_source(
+    client: AsyncClient, db
+):
+    """모든 소스에 이미 카피가 있는 기기는 후보에서 빠진다(같은 소스 중복 금지)."""
+    owner = await _token(client, "exloc-owner@example.com")
+    holder = await _token(client, "exloc-holder@example.com")
+    dev = await _device(client, holder, "exloc-holder-dev")
+    await client.put(
+        f"/devices/{dev}/sources",
+        json={"sources": [
+            {"source_id": "s1", "type": "loopback",
+             "capacity_bytes": 10**9, "used_bytes": 0},
+            {"source_id": "s2", "type": "loopback",
+             "capacity_bytes": 10**9, "used_bytes": 0},
+        ]},
+        headers=_h(holder),
+    )
+
+    def _holders(resp):
+        return [h["device_id"] for h in resp.json()["holders"]]
+
+    # s1만 사용 중 → 아직 s2가 남아 후보 유지
+    r = await client.post(
+        "/replication/placement",
+        json={"size": 1024, "count": 3, "exclude": [],
+              "exclude_locations": [[dev, "s1"]]},
+        headers=_h(owner),
+    )
+    assert dev in _holders(r)
+    # s1·s2 모두 사용 중 → 남은 소스 없음 → 후보에서 제외
+    r = await client.post(
+        "/replication/placement",
+        json={"size": 1024, "count": 3, "exclude": [],
+              "exclude_locations": [[dev, "s1"], [dev, "s2"]]},
+        headers=_h(owner),
+    )
+    assert dev not in _holders(r)
+
+
+@pytest.mark.asyncio
+async def test_migration_recreates_replicas_with_source_id(tmp_path):
+    """구 스키마(UNIQUE(chunk_id, holder_device_id))를 위치 단위로 재생성한다.
+
+    기존 카피 행은 source_id=''로 이관되고, 같은 기기의 다른 소스를 추가로 등록할 수
+    있게 된다(구 제약에서는 UNIQUE 위반).
+    """
+    import aiosqlite
+
+    from app.database import _migrate_replicas_location
+
+    db_path = str(tmp_path / "old.db")
+    async with aiosqlite.connect(db_path) as db:
+        db.row_factory = aiosqlite.Row
+        await db.executescript("""
+            CREATE TABLE chunks (chunk_id TEXT PRIMARY KEY, size INTEGER);
+            CREATE TABLE devices (id TEXT PRIMARY KEY);
+            CREATE TABLE device_sources (
+                device_id TEXT, source_id TEXT, PRIMARY KEY (device_id, source_id)
+            );
+            CREATE TABLE replicas (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chunk_id TEXT NOT NULL,
+                holder_device_id TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'active',
+                updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+                UNIQUE(chunk_id, holder_device_id)
+            );
+            INSERT INTO chunks VALUES ('c1', 100);
+            INSERT INTO devices VALUES ('d1');
+            INSERT INTO replicas (chunk_id, holder_device_id) VALUES ('c1', 'd1');
+        """)
+        await db.commit()
+
+        await _migrate_replicas_location(db)
+
+        cur = await db.execute("PRAGMA table_info(replicas)")
+        cols = {row["name"] for row in await cur.fetchall()}
+        assert "source_id" in cols
+        # 기존 행이 위치 1개로 이관됨
+        cur = await db.execute("SELECT chunk_id, source_id FROM replicas")
+        assert [tuple(r) for r in await cur.fetchall()] == [("c1", "")]
+        # 같은 기기의 다른 소스를 추가 등록할 수 있다(구 UNIQUE 제거 확인)
+        await db.execute(
+            "INSERT INTO replicas (chunk_id, holder_device_id, source_id) "
+            "VALUES ('c1', 'd1', 's2')"
+        )
+        await db.commit()
+        cur = await db.execute("SELECT COUNT(*) AS n FROM replicas")
+        assert (await cur.fetchone())["n"] == 2
+        # 같은 위치 재등록은 UNIQUE 인덱스가 막는다
+        cur = await db.execute(
+            "INSERT OR IGNORE INTO replicas "
+            "(chunk_id, holder_device_id, source_id) VALUES ('c1', 'd1', 's2')"
+        )
+        assert cur.rowcount == 0
+        # 멱등: 두 번 실행해도 아무 일도 하지 않는다
+        await _migrate_replicas_location(db)
+        cur = await db.execute("SELECT COUNT(*) AS n FROM replicas")
+        assert (await cur.fetchone())["n"] == 2

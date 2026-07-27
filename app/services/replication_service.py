@@ -14,14 +14,6 @@ from app.config import get_settings
 
 logger = logging.getLogger(__name__)
 
-# 상호 보관 한도 기본값(설정 미지정 시). 실제 값은 Settings에서 읽는다.
-RECIPROCITY_FRACTION = 0.5
-
-
-def _reciprocity_fraction() -> float:
-    """(폐기 예정) 상호 보관 비율. 구버전 클라이언트 응답에만 남긴다."""
-    return get_settings().replication_reciprocity_fraction
-
 
 def _default_quota() -> int:
     """기기별 할당량이 지정되지 않았을 때 쓰는 기본 호스팅 상한(바이트)."""
@@ -59,10 +51,15 @@ class ReplicationService:
         )
         await self.db.commit()
 
-    async def set_provided_bytes(
-        self, user_id: str, device_id: str, provided_bytes: int
+    async def set_hosted_usage(
+        self, user_id: str, device_id: str, hosted_bytes: int
     ) -> bool:
-        """디바이스의 제공 용량을 신고한다. 본인 소유 디바이스일 때만 True."""
+        """디바이스가 보고한 실제 호스팅 사용량으로 회계를 정렬한다.
+
+        record_replica/remove_replica의 증감 회계는 홀더가 청크를 직접 지운 경우 등
+        실제와 어긋날 수 있다. 보관 기기가 보고한 값이 물리 실측이므로 그것을 채택한다.
+        본인 소유 디바이스일 때만 True.
+        """
         cur = await self.db.execute(
             "SELECT id FROM devices WHERE id = ? AND user_id = ?",
             (device_id, user_id),
@@ -70,11 +67,11 @@ class ReplicationService:
         if await cur.fetchone() is None:
             return False
         await self.db.execute(
-            "INSERT INTO hosting (device_id, provided_bytes, updated_at) "
+            "INSERT INTO hosting (device_id, hosted_bytes, updated_at) "
             "VALUES (?, ?, datetime('now')) "
             "ON CONFLICT(device_id) DO UPDATE SET "
-            "provided_bytes = excluded.provided_bytes, updated_at = datetime('now')",
-            (device_id, provided_bytes),
+            "hosted_bytes = excluded.hosted_bytes, updated_at = datetime('now')",
+            (device_id, hosted_bytes),
         )
         await self.db.commit()
         return True
@@ -129,11 +126,14 @@ class ReplicationService:
         ]
 
     async def record_replica(
-        self, owner_user_id: str, chunk_id: str, holder_device_id: str
+        self, owner_user_id: str, chunk_id: str, holder_device_id: str,
+        source_id: str = "",
     ) -> bool:
-        """복제본 저장을 확정한다. 청크가 본인 소유일 때만 기록(True).
+        """카피 위치를 등록한다. 청크가 본인 소유일 때만 기록(True).
 
-        새로 등록될 때만 홀더의 hosted_bytes를 청크 크기만큼 증가시킨다(멱등).
+        멱등 단위는 (chunk_id, holder_device_id, source_id)다 — 같은 기기의 다른
+        소스에 놓인 카피는 별개 위치로 센다. 새로 등록될 때만 홀더의 hosted_bytes를
+        청크 크기만큼 증가시킨다.
         """
         cur = await self.db.execute(
             "SELECT size FROM chunks WHERE chunk_id = ? AND owner_user_id = ?",
@@ -152,9 +152,9 @@ class ReplicationService:
             return False
 
         cur = await self.db.execute(
-            "INSERT OR IGNORE INTO replicas (chunk_id, holder_device_id) "
-            "VALUES (?, ?)",
-            (chunk_id, holder_device_id),
+            "INSERT OR IGNORE INTO replicas "
+            "(chunk_id, holder_device_id, source_id) VALUES (?, ?, ?)",
+            (chunk_id, holder_device_id, source_id or ""),
         )
         newly_added = cur.rowcount == 1
         if newly_added:
@@ -169,9 +169,14 @@ class ReplicationService:
         return True
 
     async def remove_replica(
-        self, owner_user_id: str, chunk_id: str, holder_device_id: str
+        self, owner_user_id: str, chunk_id: str, holder_device_id: str,
+        source_id: str | None = None,
     ) -> bool:
-        """복제본을 제거하고 홀더의 hosted_bytes를 감한다(본인 소유 청크 한정)."""
+        """카피 위치를 제거하고 홀더의 hosted_bytes를 감한다(본인 소유 청크 한정).
+
+        source_id를 주면 그 위치만, 없으면 그 기기의 모든 위치를 제거한다(기기 반환).
+        지운 행 수만큼 회계를 감한다.
+        """
         cur = await self.db.execute(
             "SELECT size FROM chunks WHERE chunk_id = ? AND owner_user_id = ?",
             (chunk_id, owner_user_id),
@@ -180,23 +185,31 @@ class ReplicationService:
         if row is None:
             return False
         size = row["size"]
-        cur = await self.db.execute(
-            "DELETE FROM replicas WHERE chunk_id = ? AND holder_device_id = ?",
-            (chunk_id, holder_device_id),
-        )
-        if cur.rowcount and cur.rowcount > 0:
+        if source_id is None:
+            cur = await self.db.execute(
+                "DELETE FROM replicas WHERE chunk_id = ? AND holder_device_id = ?",
+                (chunk_id, holder_device_id),
+            )
+        else:
+            cur = await self.db.execute(
+                "DELETE FROM replicas WHERE chunk_id = ? AND holder_device_id = ? "
+                "AND source_id = ?",
+                (chunk_id, holder_device_id, source_id),
+            )
+        removed = cur.rowcount or 0
+        if removed > 0:
             await self.db.execute(
                 "UPDATE hosting SET hosted_bytes = MAX(0, hosted_bytes - ?), "
                 "updated_at = datetime('now') WHERE device_id = ?",
-                (size, holder_device_id),
+                (size * removed, holder_device_id),
             )
         await self.db.commit()
         return True
 
     async def list_replicas(self, chunk_id: str) -> list[dict]:
-        """청크의 홀더 목록(온라인/주소 포함)을 반환한다(복구용)."""
+        """청크의 카피 위치 목록(기기+소스, 온라인/주소 포함)을 반환한다."""
         cur = await self.db.execute(
-            "SELECT r.holder_device_id, r.status, d.is_online, "
+            "SELECT r.holder_device_id, r.source_id, r.status, d.is_online, "
             "d.connection_address "
             "FROM replicas r JOIN devices d ON d.id = r.holder_device_id "
             "WHERE r.chunk_id = ?",
@@ -206,6 +219,7 @@ class ReplicationService:
         return [
             {
                 "device_id": row["holder_device_id"],
+                "source_id": row["source_id"],
                 "status": row["status"],
                 "is_online": bool(row["is_online"]),
                 "connection_address": row["connection_address"],
@@ -215,8 +229,34 @@ class ReplicationService:
 
     # --- 배치 ---
 
+    async def _devices_fully_excluded(
+        self, exclude_locations: list[tuple[str, str]]
+    ) -> list[str]:
+        """모든 소스에 이미 카피가 있는 기기 목록(배치 후보에서 뺄 대상).
+
+        홀더가 소스를 하나만 신고했거나 신고하지 않은 경우(레거시)에는 위치 하나가
+        곧 기기 전체이므로, `(device, '')`가 배제 목록에 있으면 기기를 뺀다.
+        """
+        by_device: dict[str, set[str]] = {}
+        for device_id, source_id in exclude_locations:
+            by_device.setdefault(device_id, set()).add(source_id or "")
+        full: list[str] = []
+        for device_id, used in by_device.items():
+            cur = await self.db.execute(
+                "SELECT source_id FROM device_sources WHERE device_id = ?",
+                (device_id,),
+            )
+            known = {row["source_id"] for row in await cur.fetchall()}
+            if not known:
+                if "" in used:
+                    full.append(device_id)
+            elif known <= used:
+                full.append(device_id)
+        return full
+
     async def placement(
-        self, user_id: str, size: int, count: int, exclude: list[str]
+        self, user_id: str, size: int, count: int, exclude: list[str],
+        exclude_locations: list[tuple[str, str]] | None = None,
     ) -> list[dict]:
         """용량·온라인을 고려해 ≤count개 홀더 후보를 선정한다.
 
@@ -224,8 +264,16 @@ class ReplicationService:
         quota_bytes가 0(미지정)이면 서버 기본 할당량을 쓴다. 제공 용량의 비율을
         예약하던 방식은 폐기했다 — 상한은 서버가 정한다.
 
-        exclude된 device_id는 제외.
+        exclude된 device_id는 제외한다. exclude_locations((device_id, source_id)
+        목록)로는 이미 카피가 있는 위치를 알려, 남은 소스가 없는 기기를 뺀다
+        (같은 소스에 두 카피를 두지 않기 위해서다).
         """
+        exclude = list(exclude)
+        if exclude_locations:
+            exclude += [
+                d for d in await self._devices_fully_excluded(exclude_locations)
+                if d not in exclude
+            ]
         placeholders = ",".join("?" for _ in exclude) if exclude else ""
         exclude_clause = f"AND d.id NOT IN ({placeholders})" if exclude else ""
         # quota_bytes가 NULL(미지정)이면 기본 할당량으로 대체한다. 0은 호스팅 금지라
@@ -255,11 +303,19 @@ class ReplicationService:
     # --- 건강성 ---
 
     async def health(self, chunk_id: str) -> dict:
-        """청크의 활성 복제 수와 그중 온라인 수를 반환한다."""
+        """청크의 카피 수와 위치 분포를 반환한다.
+
+        total/online은 카피 수(위치 수), devices/online_devices는 서로 다른 기기 수다.
+        카피 3개가 한 기기에 몰린 상태(total=3, devices=1)를 분산 상태와 구분하기 위해
+        둘을 함께 돌려준다.
+        """
         cur = await self.db.execute(
             "SELECT COUNT(*) AS total, "
             "COALESCE(SUM(CASE WHEN d.is_online = 1 THEN 1 ELSE 0 END), 0) "
-            "AS online "
+            "AS online, "
+            "COUNT(DISTINCT r.holder_device_id) AS devices, "
+            "COUNT(DISTINCT CASE WHEN d.is_online = 1 "
+            "THEN r.holder_device_id END) AS online_devices "
             "FROM replicas r JOIN devices d ON d.id = r.holder_device_id "
             "WHERE r.chunk_id = ? AND r.status = 'active'",
             (chunk_id,),
@@ -269,4 +325,6 @@ class ReplicationService:
             "chunk_id": chunk_id,
             "total": row["total"] if row else 0,
             "online": row["online"] if row else 0,
+            "devices": row["devices"] if row else 0,
+            "online_devices": row["online_devices"] if row else 0,
         }

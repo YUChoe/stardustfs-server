@@ -261,10 +261,15 @@ class ErrorResponse(BaseModel):
 
 
 class HostingRequest(BaseModel):
-    """디바이스가 제공하는 스토리지 용량 신고."""
+    """디바이스의 실제 호스팅 사용량 보고.
+
+    호스팅 상한은 서버가 정하므로(프로비저닝) 클라이언트는 제공 용량을 신고하지 않고
+    실제 사용량만 보고한다. hosted_bytes로 서버 회계를 실제와 정렬한다.
+    """
 
     device_id: str = Field(min_length=1)
-    provided_bytes: int = Field(ge=0)
+    hosted_bytes: int = Field(ge=0)
+    total_bytes: int = Field(default=0, ge=0)  # 로컬 소스 총 용량(참고용)
 
 
 class PlacementRequest(BaseModel):
@@ -273,12 +278,20 @@ class PlacementRequest(BaseModel):
     size: int = Field(ge=1)
     count: int = Field(default=3, ge=1, le=10)
     exclude: list[str] = Field(default_factory=list)  # 제외할 device_id
+    # 이미 카피가 있는 위치 [(device_id, source_id), ...]. 남은 소스가 없는 기기를
+    # 후보에서 뺀다(같은 소스에 두 카피를 두지 않기 위해서다).
+    exclude_locations: list[tuple[str, str]] = Field(default_factory=list)
 
 
 class HolderInfo(BaseModel):
-    """복제 대상 홀더 후보/현황."""
+    """카피 위치 후보/현황.
+
+    source_id는 그 기기 안에서 카피를 보관한 소스다(배치 후보 응답에서는 빈 문자열 —
+    소스는 보관 기기가 정하고 저장 응답으로 알려준다).
+    """
 
     device_id: str
+    source_id: str = ""
     connection_address: str | None = None
     is_online: bool = True
     status: str = "active"
@@ -302,18 +315,25 @@ class ChunkRegisterRequest(BaseModel):
 
 
 class ReplicaRequest(BaseModel):
-    """복제본 저장 확정(홀더 등록)."""
+    """카피 위치 등록(기기+소스 단위 멱등)."""
 
     chunk_id: str = Field(min_length=1)
     holder_device_id: str = Field(min_length=1)
+    # 보관 소스. 구버전 클라이언트는 보내지 않으므로 기본 빈 문자열(위치 1개).
+    source_id: str = ""
 
 
 class HealthResponse(BaseModel):
-    """청크 복제 건강성."""
+    """청크 카피 수와 위치 분포.
+
+    total/online은 카피 수(위치 수), devices/online_devices는 서로 다른 기기 수다.
+    """
 
     chunk_id: str
     total: int
     online: int
+    devices: int = 0
+    online_devices: int = 0
 
 
 class ChunkInfo(BaseModel):

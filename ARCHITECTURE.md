@@ -73,8 +73,10 @@ StardustFS는 여러 디바이스의 스토리지를 하나의 가상 파일서�
 - 메타데이터 백업/동기화: 암호화 blob + version(CAS 낙관적 잠금, version 롱폴).
 - key 백업: 마스터키를 key_password로 암호화한 blob 보관(zero-knowledge).
 - 라우팅/릴레이: 디바이스 접속 주소 조회, 직접 연결 불가 시 HTTP 롱폴 릴레이.
-- 리플리케이션 제어 평면: `/replication/*`(청크 레지스트리·배치·복제본·건강성),
-  chunks/replicas/hosting 테이블 + 상호 보관 회계(provided·hosted, 0.5 상호 보관 한도).
+- 리플리케이션 제어 평면: `/replication/*`(청크 레지스트리·배치·카피 위치·건강성),
+  chunks/replicas/hosting 테이블. 카피 위치는 `(holder_device_id, source_id)` 단위로
+  세고(같은 기기의 다른 소스를 구분), 배치 가용량은 서버가 정한 호스팅 상한
+  (`quota_bytes`) − 사용량(`hosted_bytes`)이다(제공 용량 비율 예약은 폐기).
   위치/크기/회계 메타데이터만 저장(내용·키 미저장). UDP 랑데부(`rendezvous.py`,
   옵트인)로 홀펀칭 보조.
 

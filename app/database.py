@@ -101,8 +101,8 @@ CREATE INDEX IF NOT EXISTS idx_shares_owner ON shares(owner_user_id);
 -- 청크 내용/키는 저장하지 않고 위치/크기/회계 메타데이터만 보관)
 CREATE TABLE IF NOT EXISTS hosting (
     device_id TEXT PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,
-    -- provided_bytes: 폐기 예정(클라이언트 신고값). quota_bytes로 대체된다.
-    provided_bytes INTEGER NOT NULL DEFAULT 0,
+    -- hosted_bytes: 실제 보관 중인 타 사용자 청크 바이트. 카피 등록/해제로 증감하고
+    -- 보관 기기의 사용량 보고로 실측에 맞춘다.
     hosted_bytes INTEGER NOT NULL DEFAULT 0,
     -- quota_bytes: 서버가 정하는 이 기기의 호스팅 상한.
     -- NULL = 미지정(서버 기본 할당량 적용), 0 = 호스팅 금지.
@@ -125,17 +125,22 @@ CREATE TABLE IF NOT EXISTS chunks (
 CREATE INDEX IF NOT EXISTS idx_chunks_owner ON chunks(owner_user_id);
 CREATE INDEX IF NOT EXISTS idx_chunks_file ON chunks(owner_user_id, file_ref);
 
+-- 카피 위치 레지스트리. 한 청크의 카피는 (holder_device_id, source_id) 단위로 센다.
+-- 같은 기기의 서로 다른 소스에 놓인 카피를 구분해야 하므로 UNIQUE에 source_id가 든다
+-- (source_id=''는 소스를 알리지 않는 구버전 홀더).
 CREATE TABLE IF NOT EXISTS replicas (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     chunk_id TEXT NOT NULL REFERENCES chunks(chunk_id) ON DELETE CASCADE,
     holder_device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+    source_id TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'active',
-    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
-    UNIQUE(chunk_id, holder_device_id)
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 CREATE INDEX IF NOT EXISTS idx_replicas_chunk ON replicas(chunk_id);
 CREATE INDEX IF NOT EXISTS idx_replicas_holder ON replicas(holder_device_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_replicas_location
+    ON replicas(chunk_id, holder_device_id, source_id);
 
 -- 디바이스 소스 레지스트리: 각 디바이스가 자신의 로컬 소스 인벤토리를 신고한다
 -- (zero-knowledge: 식별자/타입/용량/사용 바이트만, 물리 경로·파일명은 저장하지 않음).
@@ -202,6 +207,77 @@ async def _migrate(db: aiosqlite.Connection) -> None:
     if "quota_bytes" not in cols:
         await db.execute("ALTER TABLE hosting ADD COLUMN quota_bytes INTEGER")
         logger.info("Migration: added hosting.quota_bytes")
+
+    # provided_bytes: 클라이언트 신고값이던 폐기 컬럼. 상한은 서버가 정하고
+    # 클라이언트는 사용량만 보고하므로 더 이상 읽지 않는다. DROP COLUMN을 지원하지
+    # 않는 SQLite에서는 컬럼을 남겨 둔다(읽지 않으므로 무해하다).
+    cursor = await db.execute("PRAGMA table_info(hosting)")
+    cols = {row[1] for row in await cursor.fetchall()}
+    if "provided_bytes" in cols:
+        try:
+            await db.execute("ALTER TABLE hosting DROP COLUMN provided_bytes")
+            logger.info("Migration: dropped hosting.provided_bytes")
+        except Exception as e:  # noqa: BLE001 — 구버전 SQLite는 그대로 둔다
+            logger.info(
+                "Migration: hosting.provided_bytes 제거 생략(미사용 컬럼): %s", e
+            )
+
+    await _migrate_replicas_location(db)
+
+
+async def _migrate_replicas_location(db: aiosqlite.Connection) -> None:
+    """replicas를 카피 위치(기기+소스) 단위로 확장한다.
+
+    기존 테이블은 `UNIQUE(chunk_id, holder_device_id)`를 인라인 제약으로 갖고 있어
+    ALTER로는 제거할 수 없다. 테이블을 새로 만들어 기존 행을 source_id=''로 옮기고
+    교체한다(기존 카피는 위치 1개로 이관된다).
+    """
+    cursor = await db.execute("PRAGMA table_info(replicas)")
+    cols = {row[1] for row in await cursor.fetchall()}
+    if not cols or "source_id" in cols:
+        return  # 테이블 미생성(스키마가 새로 만든 경우) 또는 이미 이관됨
+
+    await db.execute("PRAGMA foreign_keys=OFF")
+    try:
+        await db.execute("""
+            CREATE TABLE replicas_new (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chunk_id TEXT NOT NULL
+                    REFERENCES chunks(chunk_id) ON DELETE CASCADE,
+                holder_device_id TEXT NOT NULL
+                    REFERENCES devices(id) ON DELETE CASCADE,
+                source_id TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'active',
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        """)
+        await db.execute(
+            "INSERT INTO replicas_new "
+            "(id, chunk_id, holder_device_id, source_id, status, updated_at) "
+            "SELECT id, chunk_id, holder_device_id, '', status, updated_at "
+            "FROM replicas"
+        )
+        await db.execute("DROP TABLE replicas")
+        await db.execute("ALTER TABLE replicas_new RENAME TO replicas")
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_replicas_chunk ON replicas(chunk_id)"
+        )
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_replicas_holder "
+            "ON replicas(holder_device_id)"
+        )
+        await db.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_replicas_location "
+            "ON replicas(chunk_id, holder_device_id, source_id)"
+        )
+        await db.commit()
+        logger.info("Migration: replicas → 카피 위치(기기+소스) 단위로 재생성")
+    except Exception:
+        await db.rollback()
+        logger.error("Migration 실패: replicas 재생성 — 스키마를 바꾸지 않았습니다")
+        raise
+    finally:
+        await db.execute("PRAGMA foreign_keys=ON")
 
 
 @asynccontextmanager

@@ -101,6 +101,43 @@ class DeviceService:
             })
         return devices
 
+    async def list_devices_with_sources(self, user_id: str) -> list[dict]:
+        """디바이스 목록에 각 디바이스의 소스 인벤토리를 실어 반환한다.
+
+        GET /devices + GET /devices/sources를 따로 부르면 화면 하나를 그리는 데
+        왕복이 두 번 생긴다(GUI가 주기 폴링하므로 그만큼 반복된다). 쿼리 2회로
+        모아서 준다. 소스가 없는 디바이스는 빈 목록이다.
+        """
+        devices = await self.list_devices(user_id)
+        if not devices:
+            return []
+        by_device: dict[str, list[dict]] = {d["id"]: [] for d in devices}
+        cursor = await self.db.execute(
+            "SELECT ds.device_id, ds.source_id, ds.type, ds.capacity_bytes, "
+            "ds.used_bytes, ds.state, ds.updated_at "
+            "FROM device_sources ds JOIN devices d ON ds.device_id = d.id "
+            "WHERE d.user_id = ?",
+            (user_id,),
+        )
+        for row in await cursor.fetchall():
+            bucket = by_device.get(row["device_id"])
+            if bucket is None:
+                continue
+            bucket.append({
+                "source_id": row["source_id"],
+                "type": row["type"],
+                "capacity_bytes": row["capacity_bytes"],
+                "used_bytes": row["used_bytes"],
+                "state": row["state"],
+                "updated_at": row["updated_at"],
+            })
+        return [
+            {**device, "sources": sorted(
+                by_device[device["id"]], key=lambda s: s["source_id"] or ""
+            )}
+            for device in devices
+        ]
+
     async def delete_device(self, user_id: str, device_id: str) -> None:
         """디바이스 삭제. 소유권 검증 포함.
 

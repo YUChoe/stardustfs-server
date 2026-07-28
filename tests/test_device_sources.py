@@ -131,3 +131,113 @@ async def test_ownership_isolation(client: AsyncClient, auth_headers: dict,
     # 타인의 조회에는 내 소스가 없어야 한다
     rows = (await client.get("/devices/sources", headers=other_headers)).json()
     assert rows == []
+
+
+@pytest.mark.asyncio
+async def test_inventory_merges_devices_and_sources(
+    client: AsyncClient, auth_headers: dict
+):
+    """인벤토리가 디바이스 목록과 소스를 한 번에 돌려준다.
+
+    /devices와 /devices/sources를 따로 부르면 화면 하나에 왕복이 두 번 생긴다
+    (GUI가 주기 폴링하므로 그만큼 반복된다).
+    """
+    dev_a = await _register(client, auth_headers, "inv-a")
+    dev_b = await _register(client, auth_headers, "inv-b")
+    await client.put(
+        f"/devices/{dev_a}/sources",
+        json={"sources": [
+            {"source_id": "s2", "type": "loopback",
+             "capacity_bytes": 200, "used_bytes": 20, "state": "ready"},
+            {"source_id": "s1", "type": "loopback",
+             "capacity_bytes": 100, "used_bytes": 10, "state": "initializing"},
+        ]},
+        headers=auth_headers,
+    )
+
+    r = await client.get("/devices/inventory", headers=auth_headers)
+    assert r.status_code == 200
+    devices = {d["id"]: d for d in r.json()["devices"]}
+    assert set(devices) == {dev_a, dev_b}
+
+    # 소스는 source_id 순으로 정렬돼 오고, 소스가 없는 디바이스는 빈 목록이다
+    assert [s["source_id"] for s in devices[dev_a]["sources"]] == ["s1", "s2"]
+    assert devices[dev_b]["sources"] == []
+    s1 = devices[dev_a]["sources"][0]
+    assert s1["capacity_bytes"] == 100
+    assert s1["used_bytes"] == 10
+    assert s1["state"] == "initializing"
+    # 디바이스 필드는 /devices와 동일하다
+    assert devices[dev_a]["name"] == "inv-a"
+    assert devices[dev_a]["is_online"] is True
+
+
+@pytest.mark.asyncio
+async def test_inventory_matches_separate_endpoints(
+    client: AsyncClient, auth_headers: dict
+):
+    """인벤토리 결과가 기존 두 엔드포인트 조합과 일치한다."""
+    dev = await _register(client, auth_headers, "inv-c")
+    await client.put(
+        f"/devices/{dev}/sources",
+        json={"sources": [
+            {"source_id": "sA", "type": "loopback",
+             "capacity_bytes": 500, "used_bytes": 50, "state": "ready"},
+        ]},
+        headers=auth_headers,
+    )
+
+    inventory = (await client.get(
+        "/devices/inventory", headers=auth_headers)).json()["devices"]
+    devices = (await client.get("/devices", headers=auth_headers)).json()
+    sources = (await client.get(
+        "/devices/sources", headers=auth_headers)).json()
+
+    assert [
+        {k: v for k, v in d.items() if k != "sources"} for d in inventory
+    ] == devices
+    merged = [
+        {"source_id": s["source_id"], "type": s["type"],
+         "capacity_bytes": s["capacity_bytes"], "used_bytes": s["used_bytes"],
+         "state": s["state"], "updated_at": s["updated_at"]}
+        for s in sources
+    ]
+    assert inventory[0]["sources"] == merged
+
+
+@pytest.mark.asyncio
+async def test_inventory_is_owner_scoped(
+    client: AsyncClient, auth_headers: dict, db: aiosqlite.Connection
+):
+    """남의 디바이스·소스는 인벤토리에 들어오지 않는다."""
+    mine = await _register(client, auth_headers, "inv-mine")
+
+    await db.execute(
+        "INSERT INTO users (id, email, password_hash) VALUES (?, ?, ?)",
+        ("other-user", "other-inv@example.com", hash_password("pw12345678")),
+    )
+    await db.execute(
+        "INSERT INTO devices (id, user_id, name, os, connection_address) "
+        "VALUES (?, ?, ?, ?, ?)",
+        ("other-dev", "other-user", "theirs", "Linux", "10.0.0.9:9000"),
+    )
+    await db.execute(
+        "INSERT INTO device_sources (device_id, source_id, type, "
+        "capacity_bytes, used_bytes) VALUES (?, ?, ?, ?, ?)",
+        ("other-dev", "their-src", "loopback", 1, 0),
+    )
+    await db.commit()
+
+    devices = (await client.get(
+        "/devices/inventory", headers=auth_headers)).json()["devices"]
+    assert [d["id"] for d in devices] == [mine]
+    assert devices[0]["sources"] == []
+
+
+@pytest.mark.asyncio
+async def test_inventory_empty_without_devices(
+    client: AsyncClient, auth_headers: dict
+):
+    r = await client.get("/devices/inventory", headers=auth_headers)
+    assert r.status_code == 200
+    assert r.json()["devices"] == []

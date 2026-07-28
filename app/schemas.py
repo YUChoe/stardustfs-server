@@ -111,6 +111,32 @@ class DeviceSourcesReport(BaseModel):
     sources: list[DeviceSourceItem] = Field(default_factory=list)
 
 
+class DeviceSourceView(BaseModel):
+    """디바이스에 딸린 소스 항목(디바이스 정보는 상위에 있으므로 중복하지 않는다)."""
+
+    source_id: str
+    type: str
+    capacity_bytes: int
+    used_bytes: int
+    state: str
+    updated_at: str
+
+
+class DeviceWithSources(DeviceResponse):
+    """디바이스 + 그 디바이스의 소스 인벤토리.
+
+    화면 하나를 그리는 데 /devices와 /devices/sources를 따로 부르지 않도록 합쳤다.
+    """
+
+    sources: list[DeviceSourceView] = Field(default_factory=list)
+
+
+class DeviceInventoryResponse(BaseModel):
+    """내 모든 디바이스와 소스 인벤토리(스토리지 패널용)."""
+
+    devices: list[DeviceWithSources] = Field(default_factory=list)
+
+
 class DeviceSourceEntry(BaseModel):
     """디바이스 소스 조회 응답 항목(디바이스 정보 조인)."""
 

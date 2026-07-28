@@ -9,9 +9,11 @@ import aiosqlite
 from app.dependencies import get_current_user, get_db
 from app.schemas import (
     DeviceCreateRequest,
+    DeviceInventoryResponse,
     DeviceResponse,
     DeviceSourceEntry,
     DeviceSourcesReport,
+    DeviceWithSources,
     HeartbeatRequest,
 )
 from app.services.device_service import DeviceService
@@ -67,6 +69,23 @@ async def list_device_sources(
     """내 모든 디바이스의 소스 인벤토리 조회(리모트 스토리지 목록용)."""
     service = DeviceService(db)
     return await service.list_all_sources(current_user["id"])
+
+
+@router.get("/inventory", response_model=DeviceInventoryResponse)
+async def device_inventory(
+    current_user: dict = Depends(get_current_user),
+    db: aiosqlite.Connection = Depends(get_db),
+):
+    """내 디바이스 목록 + 각 디바이스의 소스 인벤토리를 한 번에 반환한다.
+
+    `GET /devices`와 `GET /devices/sources`를 대체한다 — 화면 하나를 그리는 데
+    왕복이 두 번 생기던 것을 1회로 줄인다(GUI가 주기 폴링하므로 그만큼 반복된다).
+    """
+    service = DeviceService(db)
+    rows = await service.list_devices_with_sources(current_user["id"])
+    return DeviceInventoryResponse(
+        devices=[DeviceWithSources(**row) for row in rows]
+    )
 
 
 @router.put("/{device_id}/sources")

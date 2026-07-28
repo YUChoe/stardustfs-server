@@ -789,3 +789,131 @@ async def test_online_judgement_accepts_both_timestamp_formats(
         assert any(h["device_id"] == dev_b for h in r.json()["holders"]), (
             f"{expr} 형식의 heartbeat를 오프라인으로 잘못 판정"
         )
+
+
+@pytest.mark.asyncio
+async def test_manifest_returns_chunks_with_holders(client: AsyncClient):
+    """매니페스트가 청크 목록과 각 청크의 카피 위치를 한 번에 돌려준다.
+
+    청크마다 /replication/replicas를 부르면 청크 수만큼 왕복이 생긴다.
+    """
+    a = await _token(client, "rep-man-a@example.com")
+    b = await _token(client, "rep-man-b@example.com")
+    dev_b = await _device(client, b, "man-holder")
+
+    for idx, cid in enumerate(("mc0", "mc1", "mc2")):
+        await client.post(
+            "/replication/chunks",
+            json={"chunk_id": cid, "file_ref": "frm", "idx": idx,
+                  "size": 100 + idx, "hash": "ab" * 32},
+            headers=_h(a),
+        )
+    # mc0에 두 위치(같은 기기의 다른 소스), mc1에 한 위치, mc2는 카피 없음
+    for cid, src in (("mc0", "s1"), ("mc0", "s2"), ("mc1", "s1")):
+        r = await client.post(
+            "/replication/replicas",
+            json={"chunk_id": cid, "holder_device_id": dev_b, "source_id": src},
+            headers=_h(a),
+        )
+        assert r.status_code == 200
+
+    r = await client.get("/replication/manifest/frm", headers=_h(a))
+    assert r.status_code == 200
+    chunks = r.json()["chunks"]
+
+    # idx 순서와 청크 메타가 /chunks와 동일하다
+    assert [c["idx"] for c in chunks] == [0, 1, 2]
+    assert [c["chunk_id"] for c in chunks] == ["mc0", "mc1", "mc2"]
+    assert chunks[0]["size"] == 100 and chunks[0]["hash"] == "ab" * 32
+
+    assert sorted(h["source_id"] for h in chunks[0]["holders"]) == ["s1", "s2"]
+    assert all(h["device_id"] == dev_b for h in chunks[0]["holders"])
+    assert chunks[0]["holders"][0]["is_online"] is True
+    assert chunks[0]["holders"][0]["connection_address"] is not None
+    assert len(chunks[1]["holders"]) == 1
+    assert chunks[2]["holders"] == []
+
+
+@pytest.mark.asyncio
+async def test_manifest_matches_per_chunk_endpoints(client: AsyncClient):
+    """매니페스트 결과가 기존 개별 엔드포인트 조합과 일치한다."""
+    a = await _token(client, "rep-man-c@example.com")
+    b = await _token(client, "rep-man-d@example.com")
+    dev_b = await _device(client, b, "man-holder-2")
+
+    await client.post(
+        "/replication/chunks",
+        json={"chunk_id": "xc0", "file_ref": "frx", "idx": 0, "size": 7},
+        headers=_h(a),
+    )
+    await client.post(
+        "/replication/replicas",
+        json={"chunk_id": "xc0", "holder_device_id": dev_b, "source_id": "sA"},
+        headers=_h(a),
+    )
+
+    manifest = (await client.get(
+        "/replication/manifest/frx", headers=_h(a))).json()["chunks"]
+    chunks = (await client.get(
+        "/replication/chunks/frx", headers=_h(a))).json()
+    holders = (await client.get(
+        "/replication/replicas/xc0", headers=_h(a))).json()
+
+    assert [
+        {k: v for k, v in c.items() if k != "holders"} for c in manifest
+    ] == chunks
+    assert manifest[0]["holders"] == holders
+
+
+@pytest.mark.asyncio
+async def test_manifest_is_owner_scoped(client: AsyncClient):
+    """남의 file_ref로는 빈 매니페스트를 받는다(소유자 한정)."""
+    a = await _token(client, "rep-man-e@example.com")
+    b = await _token(client, "rep-man-f@example.com")
+    await client.post(
+        "/replication/chunks",
+        json={"chunk_id": "oc0", "file_ref": "fro", "idx": 0, "size": 5},
+        headers=_h(a),
+    )
+    r = await client.get("/replication/manifest/fro", headers=_h(b))
+    assert r.status_code == 200
+    assert r.json()["chunks"] == []
+
+
+@pytest.mark.asyncio
+async def test_manifest_hides_stale_holder_online_flag(
+    client: AsyncClient, db
+):
+    """heartbeat가 만료된 홀더는 매니페스트에서도 오프라인으로 온다."""
+    a = await _token(client, "rep-man-g@example.com")
+    b = await _token(client, "rep-man-h@example.com")
+    dev_b = await _device(client, b, "man-stale")
+
+    await client.post(
+        "/replication/chunks",
+        json={"chunk_id": "sc0", "file_ref": "frs2", "idx": 0, "size": 5},
+        headers=_h(a),
+    )
+    await client.post(
+        "/replication/replicas",
+        json={"chunk_id": "sc0", "holder_device_id": dev_b},
+        headers=_h(a),
+    )
+    await db.execute(
+        "UPDATE devices SET last_heartbeat = datetime('now', '-1 day'), "
+        "is_online = 1 WHERE id = ?",
+        (dev_b,),
+    )
+    await db.commit()
+
+    chunks = (await client.get(
+        "/replication/manifest/frs2", headers=_h(a))).json()["chunks"]
+    assert chunks[0]["holders"][0]["is_online"] is False
+
+
+@pytest.mark.asyncio
+async def test_manifest_empty_for_unknown_file_ref(client: AsyncClient):
+    a = await _token(client, "rep-man-i@example.com")
+    r = await client.get("/replication/manifest/nosuchref", headers=_h(a))
+    assert r.status_code == 200
+    assert r.json()["chunks"] == []

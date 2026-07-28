@@ -34,6 +34,11 @@ def _online_window() -> str:
     return f"-{get_settings().heartbeat_timeout_minutes} minutes"
 
 
+# 매니페스트 IN 절 한 번에 넣을 chunk_id 수. SQLite 기본 변수 상한(999)에서
+# 다른 바인딩 몫을 남긴 값이다.
+_MANIFEST_BATCH = 900
+
+
 class ReplicationService:
     def __init__(self, db: aiosqlite.Connection) -> None:
         self.db = db
@@ -219,6 +224,47 @@ class ReplicationService:
             )
         await self.db.commit()
         return True
+
+    async def file_manifest(
+        self, owner_user_id: str, file_ref: str
+    ) -> list[dict]:
+        """파일의 청크 목록과 각 청크의 카피 위치를 한 번에 반환한다(소유자 한정).
+
+        list_chunks + 청크마다 list_replicas를 부르면 청크 수만큼 왕복이 생긴다
+        (4MiB 청크 파일 하나에 수십~수백 회). 여기서는 쿼리 2회로 끝낸다.
+        반환 형식은 청크당 list_chunks 항목 + `holders`(list_replicas와 동일 항목)다.
+        """
+        chunks = await self.list_chunks(owner_user_id, file_ref)
+        if not chunks:
+            return []
+
+        by_chunk: dict[str, list[dict]] = {c["chunk_id"]: [] for c in chunks}
+        ids = list(by_chunk)
+        # SQLite 변수 상한(기본 999)을 넘지 않도록 나눠 조회한다.
+        window = _online_window()
+        for start in range(0, len(ids), _MANIFEST_BATCH):
+            batch = ids[start:start + _MANIFEST_BATCH]
+            placeholders = ",".join("?" for _ in batch)
+            cur = await self.db.execute(
+                "SELECT r.chunk_id, r.holder_device_id, r.source_id, r.status, "
+                f"({_ONLINE_SQL}) AS is_online, d.connection_address "
+                "FROM replicas r JOIN devices d ON d.id = r.holder_device_id "
+                f"WHERE r.chunk_id IN ({placeholders})",
+                (window, *batch),
+            )
+            for row in await cur.fetchall():
+                by_chunk[row["chunk_id"]].append({
+                    "device_id": row["holder_device_id"],
+                    "source_id": row["source_id"],
+                    "status": row["status"],
+                    "is_online": bool(row["is_online"]),
+                    "connection_address": row["connection_address"],
+                })
+
+        return [
+            {**chunk, "holders": by_chunk[chunk["chunk_id"]]}
+            for chunk in chunks
+        ]
 
     async def list_replicas(self, chunk_id: str) -> list[dict]:
         """청크의 카피 위치 목록(기기+소스, 온라인/주소 포함)을 반환한다."""

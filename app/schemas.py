@@ -346,6 +346,21 @@ class ChunkInfo(BaseModel):
     hash: str | None = None
 
 
+class ChunkManifestEntry(ChunkInfo):
+    """청크 메타 + 그 청크의 카피 위치(복구·백업 재개용).
+
+    청크마다 /replication/replicas를 따로 부르지 않도록 함께 실어 보낸다.
+    """
+
+    holders: list[HolderInfo] = Field(default_factory=list)
+
+
+class FileManifestResponse(BaseModel):
+    """파일(file_ref)의 청크 매니페스트 — 청크 목록과 카피 위치를 한 번에."""
+
+    chunks: list[ChunkManifestEntry] = Field(default_factory=list)
+
+
 class ReplicationPolicy(BaseModel):
     """클라이언트가 내려받는 리플리케이션·전송 정책(프로비저닝).
 

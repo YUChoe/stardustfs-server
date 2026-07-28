@@ -13,7 +13,9 @@ from app.dependencies import get_current_user, get_db
 from app.config import get_settings
 from app.schemas import (
     ChunkInfo,
+    ChunkManifestEntry,
     ChunkRegisterRequest,
+    FileManifestResponse,
     HealthResponse,
     HolderInfo,
     HostingRequest,
@@ -126,6 +128,36 @@ async def list_chunks(
         )
         for r in rows
     ]
+
+
+@router.get("/manifest/{file_ref}", response_model=FileManifestResponse)
+async def file_manifest(
+    file_ref: str,
+    current_user: dict = Depends(get_current_user),
+    db: aiosqlite.Connection = Depends(get_db),
+):
+    """파일의 청크 목록과 각 청크의 카피 위치를 한 번에 반환한다(소유자 한정).
+
+    `GET /chunks/{file_ref}` + 청크마다 `GET /replicas/{chunk_id}`를 대체한다 —
+    청크 수만큼 왕복이 생기던 것을 요청 1회로 줄인다.
+    """
+    service = ReplicationService(db)
+    rows = await service.file_manifest(current_user["id"], file_ref)
+    return FileManifestResponse(chunks=[
+        ChunkManifestEntry(
+            chunk_id=r["chunk_id"], idx=r["idx"], size=r["size"],
+            hash=r.get("hash"),
+            holders=[
+                HolderInfo(
+                    device_id=h["device_id"], source_id=h.get("source_id", ""),
+                    status=h["status"], is_online=h["is_online"],
+                    connection_address=h["connection_address"],
+                )
+                for h in r["holders"]
+            ],
+        )
+        for r in rows
+    ])
 
 
 @router.post("/replicas", status_code=status.HTTP_200_OK)

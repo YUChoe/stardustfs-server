@@ -20,6 +20,13 @@ class Settings(BaseSettings):
     # 데이터베이스
     database_url: str = "data/stardustfs.db"
 
+    # 로깅 — 콘솔에 더해 파일에도 남긴다(서버가 죽은 뒤에도 원인을 봐야 한다).
+    # log_dir를 비우면 파일 기록을 끈다(컨테이너에서 stdout만 쓰는 경우).
+    log_dir: str = "logs"
+    log_file: str = "server.log"
+    log_max_bytes: int = 10 * 1024 * 1024  # 회전 임계(10MiB)
+    log_backup_count: int = 5              # 보관 세대 수 → 최대 약 60MiB
+
     # JWT 설정
     jwt_secret_key: str  # 환경변수 필수
     jwt_algorithm: str = "HS256"

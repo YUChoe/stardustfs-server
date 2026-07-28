@@ -139,8 +139,10 @@ CREATE TABLE IF NOT EXISTS replicas (
 
 CREATE INDEX IF NOT EXISTS idx_replicas_chunk ON replicas(chunk_id);
 CREATE INDEX IF NOT EXISTS idx_replicas_holder ON replicas(holder_device_id);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_replicas_location
-    ON replicas(chunk_id, holder_device_id, source_id);
+-- idx_replicas_location(chunk_id, holder_device_id, source_id)은 여기서 만들지
+-- 않는다. 기존 DB의 replicas에는 아직 source_id가 없어 이 스크립트 단계에서
+-- 인덱스를 만들면 "no such column: source_id"로 기동이 실패한다. 컬럼을 채우는
+-- _migrate_replicas_location이 이관 후 생성한다.
 
 -- 디바이스 소스 레지스트리: 각 디바이스가 자신의 로컬 소스 인벤토리를 신고한다
 -- (zero-knowledge: 식별자/타입/용량/사용 바이트만, 물리 경로·파일명은 저장하지 않음).
@@ -231,11 +233,21 @@ async def _migrate_replicas_location(db: aiosqlite.Connection) -> None:
     기존 테이블은 `UNIQUE(chunk_id, holder_device_id)`를 인라인 제약으로 갖고 있어
     ALTER로는 제거할 수 없다. 테이블을 새로 만들어 기존 행을 source_id=''로 옮기고
     교체한다(기존 카피는 위치 1개로 이관된다).
+
+    위치 UNIQUE 인덱스는 SCHEMA_SQL이 아니라 여기서 만든다 — 스키마 스크립트는
+    source_id가 없는 기존 replicas에도 실행되기 때문이다.
     """
     cursor = await db.execute("PRAGMA table_info(replicas)")
     cols = {row[1] for row in await cursor.fetchall()}
-    if not cols or "source_id" in cols:
-        return  # 테이블 미생성(스키마가 새로 만든 경우) 또는 이미 이관됨
+    if not cols:
+        return  # 테이블 미생성
+    if "source_id" in cols:
+        # 신규 생성이거나 이미 이관된 DB — 인덱스만 보장한다.
+        await db.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_replicas_location "
+            "ON replicas(chunk_id, holder_device_id, source_id)"
+        )
+        return
 
     await db.execute("PRAGMA foreign_keys=OFF")
     try:

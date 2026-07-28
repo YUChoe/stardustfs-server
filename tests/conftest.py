@@ -12,7 +12,7 @@ from httpx import ASGITransport, AsyncClient
 os.environ.setdefault("STARDUST_JWT_SECRET_KEY", "test-secret-key-for-testing-only")
 os.environ.setdefault("STARDUST_DATABASE_URL", ":memory:")
 
-from app.database import SCHEMA_SQL
+from app.database import SCHEMA_SQL, _migrate
 from app.main import app
 from app.dependencies import get_db
 from app.security import create_access_token
@@ -26,6 +26,9 @@ async def db() -> AsyncGenerator[aiosqlite.Connection, None]:
     conn = await aiosqlite.connect(":memory:")
     await conn.execute("PRAGMA foreign_keys=ON")
     await conn.executescript(SCHEMA_SQL)
+    # 기동과 같은 경로를 태운다 — 일부 인덱스/컬럼은 SCHEMA_SQL이 아니라
+    # 마이그레이션에서 만들어지므로(기존 DB 호환) 여기서도 실행해야 한다.
+    await _migrate(conn)
     await conn.commit()
     conn.row_factory = aiosqlite.Row
     try:

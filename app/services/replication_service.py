@@ -20,6 +20,20 @@ def _default_quota() -> int:
     return get_settings().replication_default_hosting_quota_bytes
 
 
+# devices.is_online 컬럼은 heartbeat를 받을 때 1이 되기만 하고 0으로 돌아오지 않는다
+# (만료시키는 주체가 없다). 그 컬럼으로 배치하면 죽은 기기가 영영 후보로 뽑혀 전송
+# 타임아웃만 소진하고, 카피 집계도 부풀려져 내구성 판단이 틀린다. 리플리케이션의
+# 온라인 판정은 last_heartbeat 신선도로 한다(DeviceService.is_device_online과 동일 기준).
+# 저장 형식이 'YYYY-MM-DDTHH:MM:SS'와 스키마 기본값 'YYYY-MM-DD HH:MM:SS'로 섞여 있어
+# 문자열 비교는 어긋난다 — 양쪽을 datetime()으로 정규화한다.
+_ONLINE_SQL = "datetime(d.last_heartbeat) > datetime('now', ?)"
+
+
+def _online_window() -> str:
+    """_ONLINE_SQL에 넣을 SQLite datetime 수정자(heartbeat 만료 임계)."""
+    return f"-{get_settings().heartbeat_timeout_minutes} minutes"
+
+
 class ReplicationService:
     def __init__(self, db: aiosqlite.Connection) -> None:
         self.db = db
@@ -209,11 +223,12 @@ class ReplicationService:
     async def list_replicas(self, chunk_id: str) -> list[dict]:
         """청크의 카피 위치 목록(기기+소스, 온라인/주소 포함)을 반환한다."""
         cur = await self.db.execute(
-            "SELECT r.holder_device_id, r.source_id, r.status, d.is_online, "
+            "SELECT r.holder_device_id, r.source_id, r.status, "
+            f"({_ONLINE_SQL}) AS is_online, "
             "d.connection_address "
             "FROM replicas r JOIN devices d ON d.id = r.holder_device_id "
             "WHERE r.chunk_id = ?",
-            (chunk_id,),
+            (_online_window(), chunk_id),
         )
         rows = await cur.fetchall()
         return [
@@ -285,13 +300,15 @@ class ReplicationService:
         sql = (
             f"SELECT d.id, d.connection_address, {avail_expr} AS avail "
             "FROM devices d LEFT JOIN hosting h ON h.device_id = d.id "
-            "WHERE d.is_online = 1 "
+            f"WHERE {_ONLINE_SQL} "
             f"{exclude_clause} "
             f"AND {avail_expr} >= ? "
             "ORDER BY avail DESC LIMIT ?"
         )
         default_quota = _default_quota()
-        params: list = [default_quota, *exclude, default_quota, size, count]
+        params: list = [
+            default_quota, _online_window(), *exclude, default_quota, size, count,
+        ]
         cur = await self.db.execute(sql, tuple(params))
         rows = await cur.fetchall()
         return [
@@ -309,16 +326,17 @@ class ReplicationService:
         카피 3개가 한 기기에 몰린 상태(total=3, devices=1)를 분산 상태와 구분하기 위해
         둘을 함께 돌려준다.
         """
+        window = _online_window()
         cur = await self.db.execute(
             "SELECT COUNT(*) AS total, "
-            "COALESCE(SUM(CASE WHEN d.is_online = 1 THEN 1 ELSE 0 END), 0) "
+            f"COALESCE(SUM(CASE WHEN {_ONLINE_SQL} THEN 1 ELSE 0 END), 0) "
             "AS online, "
             "COUNT(DISTINCT r.holder_device_id) AS devices, "
-            "COUNT(DISTINCT CASE WHEN d.is_online = 1 "
+            f"COUNT(DISTINCT CASE WHEN {_ONLINE_SQL} "
             "THEN r.holder_device_id END) AS online_devices "
             "FROM replicas r JOIN devices d ON d.id = r.holder_device_id "
             "WHERE r.chunk_id = ? AND r.status = 'active'",
-            (chunk_id,),
+            (window, window, chunk_id),
         )
         row = await cur.fetchone()
         return {

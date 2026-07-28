@@ -707,3 +707,85 @@ async def test_migration_recreates_replicas_with_source_id(tmp_path):
         await _migrate_replicas_location(db)
         cur = await db.execute("SELECT COUNT(*) AS n FROM replicas")
         assert (await cur.fetchone())["n"] == 2
+
+
+@pytest.mark.asyncio
+async def test_stale_heartbeat_device_excluded_everywhere(
+    client: AsyncClient, db
+):
+    """heartbeat가 만료된 기기는 배치 후보·온라인 집계에서 빠진다.
+
+    devices.is_online 컬럼은 heartbeat를 받을 때 1이 되기만 하고 0으로 돌아오지
+    않는다. 그 컬럼으로 판정하면 죽은 기기가 영영 후보로 뽑혀 클라이언트가 전송
+    타임아웃만 소진하고(실제 운영에서 관측), 카피 집계도 부풀려진다.
+    """
+    a = await _token(client, "rep-stale-a@example.com")
+    b = await _token(client, "rep-stale-b@example.com")
+    dev_b = await _device(client, b, "stale-holder")
+
+    await client.post(
+        "/replication/chunks",
+        json={"chunk_id": "cstale", "file_ref": "frs", "idx": 0, "size": 10},
+        headers=_h(a),
+    )
+    await client.post(
+        "/replication/replicas",
+        json={"chunk_id": "cstale", "holder_device_id": dev_b},
+        headers=_h(a),
+    )
+
+    # 방금 등록 → 온라인
+    r = await client.post(
+        "/replication/placement", json={"size": 10, "count": 5}, headers=_h(a)
+    )
+    assert any(h["device_id"] == dev_b for h in r.json()["holders"])
+    assert (await client.get("/replication/health/cstale", headers=_h(a))
+            ).json()["online"] == 1
+
+    # heartbeat를 만료 임계 밖으로 밀어낸다(is_online 컬럼은 1로 남겨 둔다)
+    await db.execute(
+        "UPDATE devices SET last_heartbeat = datetime('now', '-1 day'), "
+        "is_online = 1 WHERE id = ?",
+        (dev_b,),
+    )
+    await db.commit()
+
+    r = await client.post(
+        "/replication/placement", json={"size": 10, "count": 5}, headers=_h(a)
+    )
+    assert all(h["device_id"] != dev_b for h in r.json()["holders"]), (
+        "heartbeat 만료 기기가 배치 후보로 남았다"
+    )
+
+    holders = (await client.get(
+        "/replication/replicas/cstale", headers=_h(a))).json()
+    assert holders[0]["is_online"] is False
+
+    body = (await client.get(
+        "/replication/health/cstale", headers=_h(a))).json()
+    assert body["total"] == 1        # 카피는 여전히 등록되어 있고
+    assert body["online"] == 0       # 지금 쓸 수 없을 뿐이다
+    assert body["online_devices"] == 0
+
+
+@pytest.mark.asyncio
+async def test_online_judgement_accepts_both_timestamp_formats(
+    client: AsyncClient, db
+):
+    """'T' 구분자(코드 기록)와 공백 구분자(스키마 기본값) 모두 온라인으로 읽는다."""
+    a = await _token(client, "rep-fmt-a@example.com")
+    b = await _token(client, "rep-fmt-b@example.com")
+    dev_b = await _device(client, b, "fmt-holder")
+
+    for expr in ("strftime('%Y-%m-%dT%H:%M:%S','now')", "datetime('now')"):
+        await db.execute(
+            f"UPDATE devices SET last_heartbeat = {expr} WHERE id = ?", (dev_b,)
+        )
+        await db.commit()
+        r = await client.post(
+            "/replication/placement", json={"size": 10, "count": 5},
+            headers=_h(a),
+        )
+        assert any(h["device_id"] == dev_b for h in r.json()["holders"]), (
+            f"{expr} 형식의 heartbeat를 오프라인으로 잘못 판정"
+        )

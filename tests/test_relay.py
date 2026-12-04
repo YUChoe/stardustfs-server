@@ -7,18 +7,7 @@ import pytest
 from httpx import AsyncClient
 
 from app.main import app
-from app.security import create_access_token, hash_password
-
-
-async def _register_device(client: AsyncClient, headers: dict, name: str) -> str:
-    """디바이스를 등록하고 device_id를 반환한다."""
-    resp = await client.post(
-        "/devices",
-        json={"name": name, "os": "Linux", "connection_address": "10.0.0.1:9090"},
-        headers=headers,
-    )
-    assert resp.status_code == 201
-    return resp.json()["id"]
+from tests.helpers import device_headers_for, make_device, make_user
 
 
 @pytest.fixture(autouse=True)
@@ -32,9 +21,11 @@ def _clear_relay_hub():
 
 
 @pytest.mark.asyncio
-async def test_relay_round_trip(client: AsyncClient, auth_headers: dict):
+async def test_relay_round_trip(
+    client: AsyncClient, auth_headers: dict, auth_device_id: str
+):
     """요청자가 올린 요청을 대상이 폴링→응답하면 요청자가 결과를 받는다."""
-    device_id = await _register_device(client, auth_headers, "target-pc")
+    device_id = auth_device_id
 
     async def requester():
         # 1. 요청 적재
@@ -64,6 +55,9 @@ async def test_relay_round_trip(client: AsyncClient, auth_headers: dict):
         )
         assert p.status_code == 200
         polled = p.json()
+        # 요청자 신원은 서버가 인증한 값으로 채운다
+        assert polled["requester_device_id"] == auth_device_id
+        assert polled["requester_user_id"]
         assert polled["op"] == "read"
         assert polled["payload"]["physical_path"] == "f.bin"
         # 2. 결과 업로드 (불투명 result)
@@ -82,23 +76,14 @@ async def test_relay_round_trip(client: AsyncClient, auth_headers: dict):
 
 @pytest.mark.asyncio
 async def test_relay_request_cross_user_forbidden(
-    client: AsyncClient, auth_headers: dict, db
+    client: AsyncClient, auth_device_id: str, db
 ):
     """다른 user_id 소유 디바이스로의 릴레이 요청은 403."""
-    # 대상 디바이스는 auth_headers 사용자 소유
-    device_id = await _register_device(client, auth_headers, "owner-pc")
+    device_id = auth_device_id  # auth_headers 사용자 소유
 
-    # 다른 사용자 생성 + 토큰
-    pw = hash_password("otherpassword123")
-    cur = await db.execute(
-        "INSERT INTO users (email, password_hash) VALUES (?, ?) RETURNING id",
-        ("other@example.com", pw),
-    )
-    other_id = (await cur.fetchone())["id"]
-    await db.commit()
-    other_headers = {
-        "Authorization": f"Bearer {create_access_token({'sub': other_id})}"
-    }
+    other_id = await make_user(db, "other@example.com")
+    other_dev = await make_device(db, other_id, name="other-pc")
+    other_headers = await device_headers_for(db, other_id, other_dev)
 
     r = await client.post(
         "/relay/request",
@@ -114,25 +99,18 @@ async def test_relay_request_cross_user_forbidden(
 
 @pytest.mark.asyncio
 async def test_relay_replica_op_cross_user_allowed(
-    client: AsyncClient, auth_headers: dict, db
+    client: AsyncClient, auth_device_id: str, db
 ):
     """복제본 op는 타 user_id 소유 디바이스로도 릴레이 큐잉이 허용된다(200).
 
     상호 호스팅 — 소유자=요청자 인가는 홀더 ParityStore가 집행하므로 서버 릴레이는
     교차 사용자를 막지 않는다.
     """
-    device_id = await _register_device(client, auth_headers, "holder-pc")
+    device_id = auth_device_id
 
-    pw = hash_password("otherpassword123")
-    cur = await db.execute(
-        "INSERT INTO users (email, password_hash) VALUES (?, ?) RETURNING id",
-        ("owner@example.com", pw),
-    )
-    other_id = (await cur.fetchone())["id"]
-    await db.commit()
-    other_headers = {
-        "Authorization": f"Bearer {create_access_token({'sub': other_id})}"
-    }
+    other_id = await make_user(db, "owner@example.com")
+    other_dev = await make_device(db, other_id, name="owner-pc")
+    other_headers = await device_headers_for(db, other_id, other_dev)
 
     for op in ("replica_store", "replica_fetch", "replica_delete"):
         r = await client.post(
@@ -140,7 +118,7 @@ async def test_relay_replica_op_cross_user_allowed(
             json={
                 "target_device_id": device_id,
                 "op": op,
-                "payload": {"chunk_id": "c1", "auth_token": "owner-token"},
+                "payload": {"chunk_id": "c1"},
             },
             headers=other_headers,
         )
@@ -167,7 +145,7 @@ async def test_relay_request_unknown_device_404(
 
 @pytest.mark.asyncio
 async def test_relay_response_timeout_504(
-    client: AsyncClient, auth_headers: dict, monkeypatch
+    client: AsyncClient, auth_headers: dict, auth_device_id: str, monkeypatch
 ):
     """대상이 응답하지 않으면 요청자는 504를 받는다."""
     import app.routers.relay as relay_module
@@ -175,7 +153,7 @@ async def test_relay_response_timeout_504(
     # 타임아웃을 짧게 패치
     monkeypatch.setattr(relay_module, "_RESPONSE_TIMEOUT", 0.3)
 
-    device_id = await _register_device(client, auth_headers, "silent-pc")
+    device_id = auth_device_id
 
     r = await client.post(
         "/relay/request",
@@ -192,14 +170,14 @@ async def test_relay_response_timeout_504(
 
 @pytest.mark.asyncio
 async def test_relay_poll_empty_204(
-    client: AsyncClient, auth_headers: dict, monkeypatch
+    client: AsyncClient, auth_headers: dict, auth_device_id: str, monkeypatch
 ):
     """대기열이 비어있으면 폴링은 204."""
     import app.routers.relay as relay_module
 
     monkeypatch.setattr(relay_module, "_POLL_TIMEOUT", 0.3)
 
-    device_id = await _register_device(client, auth_headers, "idle-pc")
+    device_id = auth_device_id
 
     p = await client.get(
         "/relay/poll",
@@ -211,13 +189,13 @@ async def test_relay_poll_empty_204(
 
 @pytest.mark.asyncio
 async def test_relay_request_denied_when_policy_disabled(
-    client: AsyncClient, auth_headers: dict, monkeypatch
+    client: AsyncClient, auth_headers: dict, auth_device_id: str, monkeypatch
 ):
     """상품 정책으로 릴레이가 허가되지 않으면 POST /relay/request는 403."""
     import app.routers.relay as relay_module
 
     monkeypatch.setattr(relay_module, "_relay_permitted", lambda _u: False)
-    device_id = await _register_device(client, auth_headers, "gated-pc")
+    device_id = auth_device_id
     r = await client.post(
         "/relay/request",
         json={"target_device_id": device_id, "op": "read", "payload": {}},
@@ -234,3 +212,63 @@ async def test_relay_requires_auth(client: AsyncClient):
         json={"target_device_id": "x", "op": "read", "payload": {}},
     )
     assert r.status_code in (401, 403)
+
+
+@pytest.mark.asyncio
+async def test_relay_rejects_spoofed_requester_device_id(
+    client: AsyncClient, auth_headers: dict, auth_device_id: str, db
+):
+    """리뷰 PoC: 본문 requester_device_id 를 임의로 적으면 403 device_mismatch."""
+    other_id = await make_user(db, "victim@example.com")
+    victim_dev = await make_device(db, other_id, name="victim-pc")
+
+    r = await client.post(
+        "/relay/request",
+        json={
+            "target_device_id": auth_device_id, "op": "replica_fetch",
+            "payload": {}, "requester_device_id": victim_dev,
+        },
+        headers=auth_headers,
+    )
+    assert r.status_code == 403
+    assert r.json()["code"] == "device_mismatch"
+
+    # 본인 device_id 를 적는 것은 허용된다
+    ok = await client.post(
+        "/relay/request",
+        json={
+            "target_device_id": auth_device_id, "op": "replica_fetch",
+            "payload": {}, "requester_device_id": auth_device_id,
+        },
+        headers=auth_headers,
+    )
+    assert ok.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_relay_poll_only_own_device(
+    client: AsyncClient, auth_headers: dict, auth_user_id: str, db, monkeypatch
+):
+    """poll 은 본인 기기만. 같은 사용자의 다른 기기 inbox 도 읽을 수 없다."""
+    import app.routers.relay as relay_module
+
+    monkeypatch.setattr(relay_module, "_POLL_TIMEOUT", 0.2)
+    sibling = await make_device(db, auth_user_id, name="sibling")
+    p = await client.get(
+        "/relay/poll", params={"device_id": sibling}, headers=auth_headers
+    )
+    assert p.status_code == 403
+    assert p.json()["code"] == "device_mismatch"
+
+
+@pytest.mark.asyncio
+async def test_relay_rejects_web_token(
+    client: AsyncClient, web_headers: dict, auth_device_id: str
+):
+    r = await client.post(
+        "/relay/request",
+        json={"target_device_id": auth_device_id, "op": "read", "payload": {}},
+        headers=web_headers,
+    )
+    assert r.status_code == 403
+    assert r.json()["code"] == "audience_not_allowed"

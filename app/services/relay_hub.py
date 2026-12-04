@@ -26,7 +26,10 @@ class RelayMessage:
     request_id: str
     op: str
     payload: dict
+    # 서버가 인증한 요청자 신원. 호스트의 인가 판단(복제본 owner, 파일 op 같은 사용자)
+    # 에 쓰며 요청자가 정할 수 없다.
     requester_device_id: str | None = None
+    requester_user_id: str | None = None
 
 
 @dataclass
@@ -52,6 +55,7 @@ class RelayHub:
         op: str,
         payload: dict,
         requester_device_id: str | None = None,
+        requester_user_id: str | None = None,
     ) -> str:
         """요청을 대상 inbox에 적재하고 응답 Future를 등록한다.
 
@@ -66,6 +70,7 @@ class RelayHub:
             op=op,
             payload=payload,
             requester_device_id=requester_device_id,
+            requester_user_id=requester_user_id,
         )
         await self._get_inbox(target_device_id).put(message)
         logger.info(

@@ -71,6 +71,23 @@ class Settings(BaseSettings):
     # 현재는 전역 스위치(운영 정책). 향후 사용자 등급(plan)별 허가는 여기에 끼운다.
     relay_enabled: bool = True
 
+    # --- 보안 보완(security-hardening) ---
+    # 기기 등록 코드
+    enrollment_code_ttl_seconds: int = 600       # 등록 코드 만료(10분)
+    enrollment_max_active_codes: int = 5         # 사용자당 미사용·미만료 코드 상한
+    enroll_fail_limit_per_minute: int = 10       # IP 당 /enroll 실패 제한(분당)
+    # 웹 세션이 디바이스 생성·코드 발급을 하려면 실제 로그인(auth_time)이 이만큼
+    # 최근이어야 한다. refresh 회전으로는 연장되지 않는다(step-up).
+    web_stepup_max_age_seconds: int = 600
+    # 기기 refresh 수명. 회전할 때마다 새 토큰이 회전 시점부터 다시 갖는다.
+    device_refresh_token_expire_days: int = 90
+    peer_token_ttl_seconds: int = 120            # 피어 위임 토큰 수명
+    key_history_keep: int = 10                   # 키 백업 이력 보관 수
+    metadata_keep_versions: int = 20             # blob 메타데이터 보관 버전 수
+    metadata_records_history_days: int = 30      # 레코드 이력 보관 일수
+    # 기존 클라이언트 이행 엔드포인트. 이행 요청이 사라진 뒤 운영자가 끈다.
+    device_migrate_enabled: bool = True
+
     class Config:
         env_file = ".env"
         env_prefix = "STARDUST_"

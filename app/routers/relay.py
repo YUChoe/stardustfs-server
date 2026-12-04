@@ -14,8 +14,12 @@ import aiosqlite
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 
 from app.config import get_settings
-from app.dependencies import get_current_user, get_db
-from app.exceptions import DeviceAccessDeniedError, DeviceNotFoundError
+from app.dependencies import Principal, get_db, require, require_own_device
+from app.exceptions import (
+    DeviceAccessDeniedError,
+    DeviceMismatchError,
+    DeviceNotFoundError,
+)
 from app.schemas import (
     RelayPolled,
     RelayRequestAccepted,
@@ -46,11 +50,11 @@ def get_relay_hub(request: Request) -> RelayHub:
     return hub
 
 
-def _relay_permitted(current_user: dict) -> bool:
+def _relay_permitted(principal: Principal) -> bool:
     """이 사용자가 서버 릴레이를 쓸 수 있는지 상품 정책으로 판정한다.
 
     현재는 전역 스위치(settings.relay_enabled)를 따른다. 향후 사용자 등급(plan)별
-    허가는 current_user의 plan을 조회해 여기서 분기한다(MVP4).
+    허가는 principal의 plan을 조회해 여기서 분기한다(MVP4).
     """
     return get_settings().relay_enabled
 
@@ -70,7 +74,7 @@ async def _device_owner(db: aiosqlite.Connection, device_id: str) -> str:
 async def submit_request(
     body: RelayRequestBody,
     request: Request,
-    current_user: dict = Depends(get_current_user),
+    principal: Principal = Depends(require("device")),
     db: aiosqlite.Connection = Depends(get_db),
 ) -> RelayRequestAccepted:
     """요청자가 대상 디바이스 앞으로 릴레이 요청을 적재한다.
@@ -82,13 +86,19 @@ async def submit_request(
     릴레이는 서버 대역폭을 쓰는 최후 수단이므로 상품 정책으로 허가를 통제한다 —
     허가되지 않은 사용자는 403으로 거부한다(클라이언트는 직접 P2P/스웜으로 귀결).
     """
-    if not _relay_permitted(current_user):
+    if not _relay_permitted(principal):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Relay not permitted by current plan",
         )
+    # 요청자 신원은 서버가 인증한 토큰으로 정한다. 본문 값은 검증만 한다.
+    if (
+        body.requester_device_id is not None
+        and body.requester_device_id != principal.device_id
+    ):
+        raise DeviceMismatchError()
     owner = await _device_owner(db, body.target_device_id)
-    if body.op not in _REPLICA_OPS and owner != current_user["id"]:
+    if body.op not in _REPLICA_OPS and owner != principal.user_id:
         raise DeviceAccessDeniedError()
 
     hub = get_relay_hub(request)
@@ -96,7 +106,8 @@ async def submit_request(
         target_device_id=body.target_device_id,
         op=body.op,
         payload=body.payload,
-        requester_device_id=body.requester_device_id,
+        requester_device_id=principal.device_id,
+        requester_user_id=principal.user_id,
     )
     return RelayRequestAccepted(request_id=request_id)
 
@@ -105,19 +116,17 @@ async def submit_request(
 async def poll(
     request: Request,
     device_id: str,
-    current_user: dict = Depends(get_current_user),
+    principal: Principal = Depends(require("device")),
     db: aiosqlite.Connection = Depends(get_db),
 ):
     """대상 디바이스가 자신 앞으로 온 요청을 long-poll로 수신한다.
 
-    device_id 소유자가 요청자(토큰)와 같은 user_id여야 한다(403).
+    device_id 는 토큰의 device_id 와 같아야 한다(403 device_mismatch).
     타임아웃 내 요청이 없으면 빈 본문(204)을 반환한다.
     """
     from fastapi.responses import JSONResponse, Response
 
-    owner = await _device_owner(db, device_id)
-    if owner != current_user["id"]:
-        raise DeviceAccessDeniedError()
+    require_own_device(principal, device_id)
 
     hub = get_relay_hub(request)
     message = await hub.poll(device_id, timeout=_POLL_TIMEOUT)
@@ -129,6 +138,7 @@ async def poll(
         op=message.op,
         payload=message.payload,
         requester_device_id=message.requester_device_id,
+        requester_user_id=message.requester_user_id,
     )
     return JSONResponse(content=polled.model_dump())
 
@@ -137,7 +147,7 @@ async def poll(
 async def wait_response(
     request_id: str,
     request: Request,
-    current_user: dict = Depends(get_current_user),
+    principal: Principal = Depends(require("device")),
 ):
     """요청자가 대상의 처리 결과를 long-poll로 수신한다.
 
@@ -159,7 +169,7 @@ async def submit_response(
     request_id: str,
     body: RelayResponseBody,
     request: Request,
-    current_user: dict = Depends(get_current_user),
+    principal: Principal = Depends(require("device")),
 ):
     """대상이 처리 결과를 올린다. 서버는 대기 중인 요청자에게 전달한다."""
     hub = get_relay_hub(request)

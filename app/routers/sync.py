@@ -1,22 +1,21 @@
 """Metadata and key backup synchronisation router."""
 from __future__ import annotations
 
+import base64
 import time
 
-from fastapi import APIRouter, Depends, Request, status
+import aiosqlite
+from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse, Response
 
-import aiosqlite
-
-import base64
-
-from app.dependencies import get_current_user, get_db
+from app.dependencies import Principal, get_db, require
 from app.exceptions import StardustException
 from app.schemas import (
     MetadataRecordsDownloadResponse,
     MetadataRecordsUploadRequest,
     MetadataUploadResponse,
 )
+from app.services.key_backup_service import KeyBackupService, normalise_etag
 from app.services.sync_service import SyncService
 from app.services.version_notifier import VersionNotifier
 
@@ -39,35 +38,38 @@ def get_version_notifier(request: Request) -> VersionNotifier:
 @router.put("/metadata", response_model=MetadataUploadResponse)
 async def upload_metadata(
     request: Request,
-    current_user: dict = Depends(get_current_user),
+    principal: Principal = Depends(require("device")),
     db: aiosqlite.Connection = Depends(get_db),
 ):
-    """메타데이터 백업 업로드 (application/octet-stream).
+    """메타데이터 백업 업로드 (application/octet-stream), 조건부 쓰기.
 
-    X-Base-Version 헤더가 있으면 낙관적 잠금(CAS)을 적용한다.
-    헤더 값이 서버의 현재 version과 일치하지 않으면 409를 반환한다.
-    헤더가 없으면 강제 덮어쓰기(force)로 동작한다(하위 호환).
+    `X-Base-Version` 이 필수다. 없으면 428. `0` 은 생성 전용(데이터가 있으면 409
+    metadata_exists), `n` 은 현재 version 이 n 일 때만 기록한다(아니면 409
+    version_conflict). records 모드 사용자는 409 mode_mismatch 다.
     """
+    base_version_header = request.headers.get("X-Base-Version")
+    if base_version_header is None:
+        raise StardustException(
+            428, "X-Base-Version header is required", code="precondition_required"
+        )
+    try:
+        base_version = int(base_version_header)
+    except ValueError:
+        raise StardustException(422, "X-Base-Version header must be an integer")
+    if base_version < 0:
+        raise StardustException(422, "X-Base-Version header must not be negative")
+
     blob = await request.body()
     if not blob:
         raise StardustException(422, "Request body must not be empty")
 
-    base_version: int | None = None
-    base_version_header = request.headers.get("X-Base-Version")
-    if base_version_header is not None:
-        try:
-            base_version = int(base_version_header)
-        except ValueError:
-            raise StardustException(
-                422, "X-Base-Version header must be an integer"
-            )
-
     service = SyncService(db)
     version = await service.upload_metadata(
-        current_user["id"], blob, base_version=base_version
+        principal.user_id, blob, base_version=base_version,
+        device_id=principal.device_id,
     )
     # version 증가 성공 → 대기 중인 롱폴러를 깨운다 (CAS 충돌이면 위에서 409로 반환됨)
-    get_version_notifier(request).notify(current_user["id"])
+    get_version_notifier(request).notify(principal.user_id)
     return {"version": version}
 
 
@@ -75,7 +77,7 @@ async def upload_metadata(
 async def wait_metadata_version(
     request: Request,
     known_version: int = 0,
-    current_user: dict = Depends(get_current_user),
+    principal: Principal = Depends(require("device")),
     db: aiosqlite.Connection = Depends(get_db),
 ):
     """메타데이터 version 변경 롱폴링.
@@ -86,7 +88,7 @@ async def wait_metadata_version(
     """
     service = SyncService(db)
     notifier = get_version_notifier(request)
-    user_id = current_user["id"]
+    user_id = principal.user_id
 
     deadline = time.monotonic() + _WAIT_TIMEOUT
     current = await service.get_current_version(user_id)
@@ -105,12 +107,16 @@ async def wait_metadata_version(
 
 @router.get("/metadata")
 async def download_metadata(
-    current_user: dict = Depends(get_current_user),
+    version: int | None = Query(default=None, ge=1),
+    principal: Principal = Depends(require("device")),
     db: aiosqlite.Connection = Depends(get_db),
 ):
-    """메타데이터 백업 다운로드 (application/octet-stream + X-Metadata-Version 헤더)."""
+    """메타데이터 백업 다운로드 (application/octet-stream + X-Metadata-Version 헤더).
+
+    `?version=N` 이면 보관 중인 그 버전을 준다. 정리된 버전은 410, 그 밖은 404.
+    """
     service = SyncService(db)
-    blob, version = await service.download_metadata(current_user["id"])
+    blob, version = await service.download_metadata(principal.user_id, version)
     return Response(
         content=blob,
         media_type="application/octet-stream",
@@ -118,16 +124,25 @@ async def download_metadata(
     )
 
 
-@router.get("/metadata/status")
-async def metadata_status(
-    current_user: dict = Depends(get_current_user),
+@router.get("/metadata/versions")
+async def metadata_versions(
+    principal: Principal = Depends(require("device")),
     db: aiosqlite.Connection = Depends(get_db),
 ):
-    """메타데이터 백업 상태 조회 (version, uploaded_at, tombstone 정책)."""
+    """보관 중인 메타데이터 버전 목록(blob) 또는 복원 가능 최소 버전(records)."""
+    return await SyncService(db).list_versions(principal.user_id)
+
+
+@router.get("/metadata/status")
+async def metadata_status(
+    principal: Principal = Depends(require("web", "device")),
+    db: aiosqlite.Connection = Depends(get_db),
+):
+    """메타데이터 상태 조회 (version, mode, uploaded_at, tombstone 정책)."""
     from app.config import get_settings
 
     service = SyncService(db)
-    status = await service.get_metadata_status(current_user["id"])
+    status = await service.get_metadata_status(principal.user_id)
     # tombstone GC 정책값을 클라이언트에 전달 (서버는 GC를 직접 수행하지 않음)
     status["tombstone_retention_days"] = get_settings().tombstone_retention_days
     return status
@@ -136,7 +151,7 @@ async def metadata_status(
 @router.get("/metadata/records", response_model=MetadataRecordsDownloadResponse)
 async def download_metadata_records(
     since: int = 0,
-    current_user: dict = Depends(get_current_user),
+    principal: Principal = Depends(require("device")),
     db: aiosqlite.Connection = Depends(get_db),
 ):
     """레코드 증분 다운로드 (파셜 동기화).
@@ -146,11 +161,37 @@ async def download_metadata_records(
     전체 blob 경로로 초기화하도록 한다(점진 전환).
     """
     service = SyncService(db)
-    if not await service.records_supported(current_user["id"]):
+    if not await service.records_supported(principal.user_id):
         raise StardustException(404, "Record-level metadata sync not available")
-    version, records = await service.download_records(current_user["id"], since)
+    version, records = await service.download_records(principal.user_id, since)
     return {
         "current_version": version,
+        "records": [
+            {
+                "record_id": rec["record_id"],
+                "record_version": rec["record_version"],
+                "encrypted_record": base64.b64encode(
+                    rec["encrypted_record"]
+                ).decode("ascii"),
+            }
+            for rec in records
+        ],
+    }
+
+
+@router.get("/metadata/records/snapshot")
+async def metadata_records_snapshot(
+    version: int = Query(ge=0),
+    principal: Principal = Depends(require("device")),
+    db: aiosqlite.Connection = Depends(get_db),
+):
+    """버전 V 직후의 레코드 집합(복원용). 정리된 구간이면 410."""
+    current, records = await SyncService(db).records_snapshot(
+        principal.user_id, version
+    )
+    return {
+        "version": version,
+        "current_version": current,
         "records": [
             {
                 "record_id": rec["record_id"],
@@ -168,7 +209,7 @@ async def download_metadata_records(
 async def upload_metadata_records(
     request: Request,
     payload: MetadataRecordsUploadRequest,
-    current_user: dict = Depends(get_current_user),
+    principal: Principal = Depends(require("device")),
     db: aiosqlite.Connection = Depends(get_db),
 ):
     """레코드 증분 업로드 (파셜 동기화, base_version CAS).
@@ -188,37 +229,71 @@ async def upload_metadata_records(
 
     service = SyncService(db)
     version = await service.upload_records(
-        current_user["id"], payload.base_version, records, payload.purge_ids
+        principal.user_id, payload.base_version, records, payload.purge_ids
     )
-    get_version_notifier(request).notify(current_user["id"])
+    get_version_notifier(request).notify(principal.user_id)
     return {"version": version}
 
 
-@router.put("/key", status_code=status.HTTP_200_OK)
+def _key_headers(info: dict) -> dict[str, str]:
+    return {
+        "ETag": f'"{info["sha256"]}"',
+        "X-Key-Version": str(info["version"]),
+        "X-Key-Format": str(info["format"]),
+    }
+
+
+@router.put("/key")
 async def upload_key(
     request: Request,
-    current_user: dict = Depends(get_current_user),
+    principal: Principal = Depends(require("device")),
     db: aiosqlite.Connection = Depends(get_db),
 ):
-    """암호화 키 백업 업로드 (application/octet-stream)."""
-    blob = await request.body()
-    if not blob:
-        raise StardustException(422, "Request body must not be empty")
+    """암호화 키 백업 업로드 (application/octet-stream), 조건부 쓰기.
 
-    service = SyncService(db)
-    await service.upload_key(current_user["id"], blob)
-    return {"status": "ok"}
+    `If-None-Match: *` 는 생성 전용(201, 있으면 412), `If-Match: "<sha256>"` 는
+    그 해시일 때만 교체(200, 아니면 412). 조건이 없으면 428. 본문은 v2 형식이어야
+    하고(422 invalid_key_backup) 조건 검사가 본문 검사보다 먼저다.
+    """
+    if_none_match = request.headers.get("If-None-Match")
+    if_match = request.headers.get("If-Match")
+    create_only = if_match is None and if_none_match is not None and (
+        if_none_match.strip() == "*"
+    )
+    blob = await request.body()
+
+    status_code, info = await KeyBackupService(db).put(
+        principal.user_id,
+        blob,
+        principal.device_id,
+        create_only=create_only,
+        if_match=normalise_etag(if_match) if if_match is not None else None,
+    )
+    return JSONResponse(content=info, status_code=status_code, headers=_key_headers(info))
+
+
+@router.get("/key/versions")
+async def key_versions(
+    principal: Principal = Depends(require("device")),
+    db: aiosqlite.Connection = Depends(get_db),
+):
+    """키 백업의 현재·이력 버전 목록(최신 먼저)."""
+    return await KeyBackupService(db).versions(principal.user_id)
 
 
 @router.get("/key")
 async def download_key(
-    current_user: dict = Depends(get_current_user),
+    version: int | None = Query(default=None, ge=1),
+    principal: Principal = Depends(require("device")),
     db: aiosqlite.Connection = Depends(get_db),
 ):
-    """암호화 키 백업 다운로드 (application/octet-stream)."""
-    service = SyncService(db)
-    blob = await service.download_key(current_user["id"])
+    """암호화 키 백업 다운로드 (application/octet-stream).
+
+    `?version=N` 이면 현재 또는 이력의 그 버전을 준다. ETag/X-Key-* 헤더 포함.
+    """
+    item = await KeyBackupService(db).get(principal.user_id, version)
     return Response(
-        content=blob,
+        content=item["blob"],
         media_type="application/octet-stream",
+        headers=_key_headers(item),
     )

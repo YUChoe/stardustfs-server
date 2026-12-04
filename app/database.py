@@ -19,7 +19,9 @@ CREATE TABLE IF NOT EXISTS users (
     password_hash TEXT,
     oauth_provider TEXT,
     oauth_id TEXT,
-    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    -- 전체 로그아웃이 올린다. access 토큰의 tv 클레임과 다르면 401.
+    token_version INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS devices (
@@ -30,7 +32,10 @@ CREATE TABLE IF NOT EXISTS devices (
     connection_address TEXT NOT NULL,
     last_heartbeat TEXT NOT NULL DEFAULT (datetime('now')),
     is_online INTEGER NOT NULL DEFAULT 1,
-    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    -- NULL = 등록 대기(코드 교환 전). 대기·폐기 기기는 placement/routing/소스 목록에서 뺀다.
+    enrolled_at TEXT,
+    revoked_at TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_devices_user_id ON devices(user_id);
@@ -40,7 +45,8 @@ CREATE TABLE IF NOT EXISTS metadata_backups (
     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     encrypted_blob BLOB NOT NULL,
     version INTEGER NOT NULL DEFAULT 1,
-    uploaded_at TEXT NOT NULL DEFAULT (datetime('now'))
+    uploaded_at TEXT NOT NULL DEFAULT (datetime('now')),
+    uploaded_by_device_id TEXT  -- FK 없음: 기기를 지워도 이력은 남는다
 );
 
 CREATE INDEX IF NOT EXISTS idx_metadata_backups_user_id ON metadata_backups(user_id);
@@ -64,14 +70,34 @@ CREATE INDEX IF NOT EXISTS idx_metadata_records_version
 -- 파셜 동기화용 user별 글로벌 version 카운터 (metadata_backups.version과 동일 의미).
 CREATE TABLE IF NOT EXISTS metadata_version (
     user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
-    current_version INTEGER NOT NULL DEFAULT 0
+    current_version INTEGER NOT NULL DEFAULT 0,
+    -- 'none' | 'blob' | 'records'. 첫 쓰기로 정해지고 바뀌지 않는다.
+    mode TEXT NOT NULL DEFAULT 'none',
+    -- 레코드 이력을 정리한 최대 superseded_by_version. 이보다 작은 V의 스냅샷은 410.
+    history_floor INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS key_backups (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id TEXT NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
     encrypted_blob BLOB NOT NULL,
-    uploaded_at TEXT NOT NULL DEFAULT (datetime('now'))
+    uploaded_at TEXT NOT NULL DEFAULT (datetime('now')),
+    version INTEGER NOT NULL DEFAULT 1,
+    sha256 TEXT,
+    format_version INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS key_backups_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    version INTEGER NOT NULL,
+    encrypted_blob BLOB NOT NULL,
+    sha256 TEXT NOT NULL,
+    format_version INTEGER NOT NULL DEFAULT 1,
+    uploaded_at TEXT NOT NULL,
+    replaced_at TEXT NOT NULL DEFAULT (datetime('now')),
+    replaced_by_device_id TEXT,
+    UNIQUE (user_id, version)
 );
 
 CREATE TABLE IF NOT EXISTS refresh_tokens (
@@ -80,7 +106,11 @@ CREATE TABLE IF NOT EXISTS refresh_tokens (
     token_hash TEXT NOT NULL UNIQUE,
     is_revoked INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
-    expires_at TEXT NOT NULL
+    expires_at TEXT NOT NULL,
+    -- 'web' | 'device' | 'legacy'(컷오버 이전 발급분, 기본값)
+    audience TEXT NOT NULL DEFAULT 'legacy',
+    device_id TEXT REFERENCES devices(id) ON DELETE CASCADE,
+    auth_time TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_refresh_tokens_user_id ON refresh_tokens(user_id);
@@ -158,6 +188,37 @@ CREATE TABLE IF NOT EXISTS device_sources (
 );
 
 CREATE INDEX IF NOT EXISTS idx_device_sources_device ON device_sources(device_id);
+
+-- 기기 등록 코드. 원문은 저장하지 않고 HMAC만 둔다.
+CREATE TABLE IF NOT EXISTS enrollment_codes (
+    code_hmac TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    expires_at TEXT NOT NULL,
+    used_at TEXT,
+    client_nonce TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_enrollment_codes_user ON enrollment_codes(user_id);
+
+-- 레코드 모드 이력: 업서트·purge 직전 행을 보존한다. 한 행은
+-- [record_version, superseded_by_version) 구간에서 유효했다.
+CREATE TABLE IF NOT EXISTS metadata_records_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    record_id TEXT NOT NULL,
+    encrypted_record BLOB NOT NULL,
+    record_version INTEGER NOT NULL,
+    superseded_by_version INTEGER NOT NULL,
+    purged INTEGER NOT NULL DEFAULT 0,
+    superseded_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_mrh_user_version
+    ON metadata_records_history(user_id, superseded_by_version);
+CREATE INDEX IF NOT EXISTS idx_mrh_user_time
+    ON metadata_records_history(user_id, superseded_at);
 """
 
 
@@ -225,6 +286,86 @@ async def _migrate(db: aiosqlite.Connection) -> None:
             )
 
     await _migrate_replicas_location(db)
+    await _migrate_security_hardening(db)
+
+
+async def _table_columns(db: aiosqlite.Connection, table: str) -> set[str]:
+    cursor = await db.execute(f"PRAGMA table_info({table})")
+    return {row[1] for row in await cursor.fetchall()}
+
+
+async def _add_column(
+    db: aiosqlite.Connection, table: str, column: str, ddl: str
+) -> bool:
+    """컬럼이 없을 때만 추가한다. 새로 추가했으면 True."""
+    if column in await _table_columns(db, table):
+        return False
+    await db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+    logger.info("Migration: added %s.%s", table, column)
+    return True
+
+
+async def _migrate_security_hardening(db: aiosqlite.Connection) -> None:
+    """보안 보완 스키마(추가 전용)와 백필. 모든 단계는 멱등이다."""
+    import hashlib
+
+    await _add_column(db, "users", "token_version", "INTEGER NOT NULL DEFAULT 0")
+
+    # 기존 기기는 등록 완료로 본다. NULL이 '등록 대기'를 뜻하므로 컬럼을 새로 추가한
+    # 실행에서만 백필한다(이후 실행이 대기 기기를 등록 완료로 바꾸면 안 된다).
+    if await _add_column(db, "devices", "enrolled_at", "TEXT"):
+        await db.execute("UPDATE devices SET enrolled_at = created_at")
+    await _add_column(db, "devices", "revoked_at", "TEXT")
+
+    await _add_column(
+        db, "refresh_tokens", "audience", "TEXT NOT NULL DEFAULT 'legacy'"
+    )
+    await _add_column(
+        db, "refresh_tokens", "device_id",
+        "TEXT REFERENCES devices(id) ON DELETE CASCADE",
+    )
+    await _add_column(db, "refresh_tokens", "auth_time", "TEXT")
+
+    await _add_column(db, "key_backups", "version", "INTEGER NOT NULL DEFAULT 1")
+    await _add_column(db, "key_backups", "sha256", "TEXT")
+    await _add_column(
+        db, "key_backups", "format_version", "INTEGER NOT NULL DEFAULT 1"
+    )
+    await _add_column(db, "metadata_backups", "uploaded_by_device_id", "TEXT")
+    await _add_column(
+        db, "metadata_version", "mode", "TEXT NOT NULL DEFAULT 'none'"
+    )
+    await _add_column(
+        db, "metadata_version", "history_floor", "INTEGER NOT NULL DEFAULT 0"
+    )
+
+    # key_backups 백필: SQLite에는 sha256 함수가 없어 파이썬으로 채운다.
+    # 형식은 길이로 판정한다(헤더 없는 v1은 정확히 76바이트).
+    cursor = await db.execute(
+        "SELECT id, encrypted_blob FROM key_backups WHERE sha256 IS NULL"
+    )
+    for row in await cursor.fetchall():
+        blob = bytes(row[1])
+        await db.execute(
+            "UPDATE key_backups SET sha256 = ?, format_version = ? WHERE id = ?",
+            (hashlib.sha256(blob).hexdigest(), 1 if len(blob) == 76 else 2, row[0]),
+        )
+
+    # 메타데이터 모드 백필. 기존에 metadata_version 행이 있던 사용자는 records
+    # 모드였다(행은 레코드 업로드가 만들었다). 행 없이 blob만 있던 사용자는 blob.
+    # 두 문장 모두 mode='none' 행/행 없는 사용자만 건드리므로 반복 실행해도 같다.
+    await db.execute(
+        "UPDATE metadata_version SET mode = 'records' "
+        "WHERE mode = 'none' AND (current_version > 0 OR EXISTS ("
+        "SELECT 1 FROM metadata_records r "
+        "WHERE r.user_id = metadata_version.user_id))"
+    )
+    await db.execute(
+        "INSERT INTO metadata_version (user_id, current_version, mode) "
+        "SELECT user_id, MAX(version), 'blob' FROM metadata_backups "
+        "WHERE user_id NOT IN (SELECT user_id FROM metadata_version) "
+        "GROUP BY user_id"
+    )
 
 
 async def _migrate_replicas_location(db: aiosqlite.Connection) -> None:

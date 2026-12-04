@@ -20,10 +20,8 @@ def _clear_notifier():
 
 
 async def _upload(client: AsyncClient, headers: dict, blob: bytes,
-                  base_version: int | None = None) -> int:
-    h = dict(headers)
-    if base_version is not None:
-        h["X-Base-Version"] = str(base_version)
+                  base_version: int = 0) -> int:
+    h = {**headers, "X-Base-Version": str(base_version)}
     resp = await client.put("/sync/metadata", content=blob, headers=h)
     assert resp.status_code == 200
     return resp.json()["version"]

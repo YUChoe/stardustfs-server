@@ -5,44 +5,27 @@ import pytest
 import aiosqlite
 from httpx import AsyncClient
 
-from app.security import create_access_token
+from tests.helpers import device_headers_for, make_device, make_user
 
 
 async def _make_user(db: aiosqlite.Connection, email: str) -> tuple[str, dict]:
-    """사용자를 생성하고 (user_id, auth_headers)를 반환한다."""
-    from app.security import hash_password
-
-    cursor = await db.execute(
-        "INSERT INTO users (email, password_hash) VALUES (?, ?) RETURNING id",
-        (email, hash_password("pw12345678")),
-    )
-    row = await cursor.fetchone()
-    await db.commit()
-    user_id = row["id"]
-    token = create_access_token({"sub": user_id})
-    return user_id, {"Authorization": f"Bearer {token}"}
+    """사용자와 그 기기를 만들고 (user_id, 기기 토큰 헤더)를 반환한다."""
+    user_id = await make_user(db, email)
+    device_id = await make_device(db, user_id, name="own-dev")
+    return user_id, await device_headers_for(db, user_id, device_id)
 
 
 async def _make_device(db: aiosqlite.Connection, user_id: str) -> str:
     """user_id 소유의 디바이스를 생성하고 device_id를 반환한다."""
-    cursor = await db.execute(
-        "INSERT INTO devices (user_id, name, os, connection_address, "
-        "last_heartbeat, is_online) "
-        "VALUES (?, 'dev', 'linux', '127.0.0.1:9090', datetime('now'), 1) "
-        "RETURNING id",
-        (user_id,),
-    )
-    row = await cursor.fetchone()
-    await db.commit()
-    return row["id"]
+    return await make_device(db, user_id, name="dev", connection_address="127.0.0.1:9090")
 
 
 @pytest.mark.asyncio
 async def test_create_share_success(
-    client: AsyncClient, auth_headers: dict, auth_user_id: str, db
+    client: AsyncClient, auth_headers: dict, auth_device_id: str, db
 ):
     """소유자가 자기 디바이스 파일에 공유 토큰을 발급한다."""
-    device_id = await _make_device(db, auth_user_id)
+    device_id = auth_device_id
     resp = await client.post(
         "/shares",
         json={"device_id": device_id, "physical_path": "a/b.txt",
@@ -72,14 +55,45 @@ async def test_create_share_not_owner_403(
         headers=auth_headers,
     )
     assert resp.status_code == 403
+    assert resp.json()["code"] == "device_mismatch"
+
+
+@pytest.mark.asyncio
+async def test_create_share_sibling_device_403(
+    client: AsyncClient, auth_headers: dict, auth_user_id: str, db
+):
+    """같은 사용자의 다른 기기 이름으로도 발급할 수 없다(본인 device_id 만)."""
+    sibling = await _make_device(db, auth_user_id)
+    resp = await client.post(
+        "/shares",
+        json={"device_id": sibling, "physical_path": "x.txt",
+              "expires_in_seconds": 3600},
+        headers=auth_headers,
+    )
+    assert resp.status_code == 403
+    assert resp.json()["code"] == "device_mismatch"
+
+
+@pytest.mark.asyncio
+async def test_create_share_requires_device_token(
+    client: AsyncClient, web_headers: dict, auth_device_id: str
+):
+    resp = await client.post(
+        "/shares",
+        json={"device_id": auth_device_id, "physical_path": "x.txt",
+              "expires_in_seconds": 3600},
+        headers=web_headers,
+    )
+    assert resp.status_code == 403
+    assert resp.json()["code"] == "audience_not_allowed"
 
 
 @pytest.mark.asyncio
 async def test_create_share_invalid_expiry_422(
-    client: AsyncClient, auth_headers: dict, auth_user_id: str, db
+    client: AsyncClient, auth_headers: dict, auth_device_id: str, db
 ):
     """expires_in_seconds 범위 밖이면 422."""
-    device_id = await _make_device(db, auth_user_id)
+    device_id = auth_device_id
     resp = await client.post(
         "/shares",
         json={"device_id": device_id, "physical_path": "x.txt",
@@ -91,10 +105,10 @@ async def test_create_share_invalid_expiry_422(
 
 @pytest.mark.asyncio
 async def test_get_share_success(
-    client: AsyncClient, auth_headers: dict, auth_user_id: str, db
+    client: AsyncClient, auth_headers: dict, auth_device_id: str, db
 ):
     """수신자가 공유 토큰을 조회하면 device_id를 받는다 (physical_path 비노출)."""
-    device_id = await _make_device(db, auth_user_id)
+    device_id = auth_device_id
     create = await client.post(
         "/shares",
         json={"device_id": device_id, "physical_path": "secret/path.txt",
@@ -123,10 +137,10 @@ async def test_get_share_not_found_404(client: AsyncClient, auth_headers: dict):
 
 @pytest.mark.asyncio
 async def test_get_share_expired_410(
-    client: AsyncClient, auth_headers: dict, auth_user_id: str, db
+    client: AsyncClient, auth_headers: dict, auth_device_id: str, db
 ):
     """만료된 토큰 조회 시 410."""
-    device_id = await _make_device(db, auth_user_id)
+    device_id = auth_device_id
     create = await client.post(
         "/shares",
         json={"device_id": device_id, "physical_path": "p.txt",
@@ -148,10 +162,10 @@ async def test_get_share_expired_410(
 
 @pytest.mark.asyncio
 async def test_verify_share_path_match(
-    client: AsyncClient, auth_headers: dict, auth_user_id: str, db
+    client: AsyncClient, auth_headers: dict, auth_device_id: str, db
 ):
     """verify는 경로가 일치할 때만 valid=true."""
-    device_id = await _make_device(db, auth_user_id)
+    device_id = auth_device_id
     create = await client.post(
         "/shares",
         json={"device_id": device_id, "physical_path": "a/b.txt",
@@ -175,10 +189,10 @@ async def test_verify_share_path_match(
 
 @pytest.mark.asyncio
 async def test_verify_share_expired_monotonic(
-    client: AsyncClient, auth_headers: dict, auth_user_id: str, db
+    client: AsyncClient, auth_headers: dict, auth_device_id: str, db
 ):
     """만료되면 경로가 일치해도 valid=false (만료 단조성)."""
-    device_id = await _make_device(db, auth_user_id)
+    device_id = auth_device_id
     create = await client.post(
         "/shares",
         json={"device_id": device_id, "physical_path": "a/b.txt",
@@ -201,10 +215,10 @@ async def test_verify_share_expired_monotonic(
 
 @pytest.mark.asyncio
 async def test_routing_with_share_token_bypasses_ownership(
-    client: AsyncClient, auth_headers: dict, auth_user_id: str, db
+    client: AsyncClient, auth_headers: dict, auth_device_id: str, db
 ):
     """유효한 share_token 보유자는 소유권 없이도 routing 정보를 받는다."""
-    device_id = await _make_device(db, auth_user_id)
+    device_id = auth_device_id
     create = await client.post(
         "/shares",
         json={"device_id": device_id, "physical_path": "a/b.txt",

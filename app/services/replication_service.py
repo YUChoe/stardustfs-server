@@ -321,6 +321,8 @@ class ReplicationService:
     ) -> list[dict]:
         """용량·온라인을 고려해 ≤count개 홀더 후보를 선정한다.
 
+        등록 대기·폐기 기기는 후보에서 뺀다.
+
         가용 = quota_bytes - hosted_bytes ≥ size 인 온라인 디바이스 중 가용량 큰 순.
         quota_bytes가 0(미지정)이면 서버 기본 할당량을 쓴다. 제공 용량의 비율을
         예약하던 방식은 폐기했다 — 상한은 서버가 정한다.
@@ -347,6 +349,7 @@ class ReplicationService:
             f"SELECT d.id, d.connection_address, {avail_expr} AS avail "
             "FROM devices d LEFT JOIN hosting h ON h.device_id = d.id "
             f"WHERE {_ONLINE_SQL} "
+            "AND d.enrolled_at IS NOT NULL AND d.revoked_at IS NULL "
             f"{exclude_clause} "
             f"AND {avail_expr} >= ? "
             "ORDER BY avail DESC LIMIT ?"

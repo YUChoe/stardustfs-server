@@ -6,7 +6,7 @@ import logging
 import aiosqlite
 from fastapi import APIRouter, Depends, Header
 
-from app.dependencies import get_current_user, get_db
+from app.dependencies import Principal, get_db, require
 from app.exceptions import DeviceAccessDeniedError, DeviceNotFoundError
 from app.schemas import RoutingResponse
 from app.services.device_service import DeviceService
@@ -20,7 +20,7 @@ router = APIRouter(prefix="/routing", tags=["routing"])
 @router.get("/{device_id}", response_model=RoutingResponse)
 async def get_routing_info(
     device_id: str,
-    current_user: dict = Depends(get_current_user),
+    principal: Principal = Depends(require("device")),
     db: aiosqlite.Connection = Depends(get_db),
     x_share_token: str | None = Header(default=None),
 ):
@@ -32,7 +32,8 @@ async def get_routing_info(
     # 디바이스 조회
     cursor = await db.execute(
         "SELECT id, user_id, connection_address, last_heartbeat "
-        "FROM devices WHERE id = ?",
+        "FROM devices WHERE id = ? "
+        "AND enrolled_at IS NOT NULL AND revoked_at IS NULL",
         (device_id,),
     )
     row = await cursor.fetchone()
@@ -48,7 +49,7 @@ async def get_routing_info(
         )
         share_authorised = share_device == device_id
 
-    if not share_authorised and row["user_id"] != current_user["id"]:
+    if not share_authorised and row["user_id"] != principal.user_id:
         raise DeviceAccessDeniedError()
 
     # 실시간 온라인 상태 판정

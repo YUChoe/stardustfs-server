@@ -67,16 +67,45 @@ StardustFS는 여러 디바이스의 스토리지를 하나의 가상 파일서�
 
 ## 중앙 서버 (별도 저장소 ../stardustfs-server, FastAPI)
 
-- 인증: `/auth/register`·`/auth/login`(access 15분 + refresh 30일 회전)·`/auth/refresh`·
-  `/auth/logout`(refresh 취소)·`/auth/verify`(P2P 토큰 위임 검증).
-- device: `/devices` 등록/목록(같은 (user, name, os)면 재사용).
-- 메타데이터 백업/동기화: 암호화 blob + version(CAS 낙관적 잠금, version 롱폴).
-- key 백업: 마스터키를 key_password로 암호화한 blob 보관(zero-knowledge).
+- 인증(security-hardening, 서버·클라이언트 동시 배포): 토큰은 `aud` 로 종류가 나뉜다.
+  웹 세션(`aud=web`, access 15분 + refresh 30일, `auth_time`·`tv` 클레임)은 `/auth/login`·
+  OAuth 가 발급하고, 기기(`aud=device`, `device_id`, refresh 90일이며 회전마다 연장)는
+  `/enroll`(등록 코드 교환)과 `/auth/device-migrate`(기존 클라이언트 1회 이행, Legacy
+  refresh 만 받음)가 발급한다. 피어 위임 토큰(`aud=p2p`, holder·scope 에 묶인 120초)은
+  `/auth/peer-token` 이 발급하고 `/auth/verify` 가 검증한다. `aud` 없는 컷오버 이전
+  토큰은 모든 API 에서 401 `legacy_token_retired` 다. 엔드포인트별 허용 audience 는
+  `app/routers/` 의 `require(...)` 의존성이 집행하고(매트릭스는
+  `.kiro/specs/security-hardening/design.md` 3.3) 오류 본문은 `{detail, code}` 다.
+  `/auth/refresh`·`/auth/logout`(자기 refresh)·`/auth/logout-all`(웹 전용: 모든 refresh
+  폐기 + `token_version` 증가 + 모든 기기 폐기)이 세션을 관리한다.
+- device: 웹이 `POST /devices` 로 등록 대기 기기와 1회용 등록 코드(10분, 웹 로그인 10분
+  이내만)를 만들고, 기기는 코드를 `/enroll` 로 교환한다. `/devices/{id}/revoke`(폐기,
+  복제 레지스트리 보존), `/devices/{id}/enrollment-code`(재등록 코드, 같은 device_id
+  복구). 기기는 자기 device_id 에 대해서만 heartbeat·소스·호스팅·공유를 쓴다. UDP
+  랑데부도 기기 토큰의 device_id 와 메시지 device_id 가 같아야 한다. 릴레이 요청자
+  신원(`requester_user_id/device_id`)은 서버가 토큰으로 채운다.
+- 메타데이터 백업/동기화: 암호화 blob 또는 records 모드(사용자별 첫 쓰기로 고정, 단일
+  `metadata_version` 카운터). 모든 쓰기는 조건부(CAS)다: blob 은 `X-Base-Version` 필수
+  (없으면 428, `0` 은 생성 전용), 최근 20개 보관·`GET /sync/metadata?version=N`·
+  `/sync/metadata/versions`, records 는 직전 행을 이력에 보존하고
+  `/sync/metadata/records/snapshot?version=V` 로 시점 복원.
+- key 백업: 마스터키를 key_password로 암호화한 v2 형식(`SDKB` 헤더) blob 보관
+  (zero-knowledge). 쓰기는 `If-None-Match: *`(생성) 또는 `If-Match: "<sha256>"`(교체)
+  뿐이고(없으면 428), 교체 시 직전 blob 을 `key_backups_history` 에 남긴다. v1(헤더
+  없는 76바이트)은 읽기 전용이며 승격은 클라이언트가 한다.
 - 라우팅/릴레이: 디바이스 접속 주소 조회, 직접 연결 불가 시 HTTP 롱폴 릴레이.
+- 컷오버 운영: 이행 요청·Legacy 토큰 거부 건수는 INFO 로그(`Cutover:`)로 집계한다.
+  이행 요청이 사라지면 `STARDUST_DEVICE_MIGRATE_ENABLED=false` 로 끈다. 절차와 DB 리허설은
+  [docs/security-hardening-cutover.md](./docs/security-hardening-cutover.md).
+- 참고: `.kiro/specs/mvp2-central-server` 의 인증·기기 등록 서술(클라이언트 자기 등록
+  `POST /devices` upsert, 계정 토큰 하나로 모든 API, 무조건 덮어쓰는 `PUT /sync/key`·
+  `PUT /sync/metadata`)은 이 보안 보완으로 대체되었다. 해당 spec 은 이력 문서로 남기고
+  현재 동작은 `.kiro/specs/security-hardening` 과 이 문서를 따른다.
 - 리플리케이션 제어 평면: `/replication/*`(청크 레지스트리·배치·카피 위치·건강성),
   chunks/replicas/hosting 테이블. 카피 위치는 `(holder_device_id, source_id)` 단위로
   세고(같은 기기의 다른 소스를 구분), 배치 가용량은 서버가 정한 호스팅 상한
-  (`quota_bytes`) − 사용량(`hosted_bytes`)이다(제공 용량 비율 예약은 폐기).
+  (`quota_bytes`) − 사용량(`hosted_bytes`)이다(제공 용량 비율 예약은 폐기). 등록 대기·
+  폐기 기기는 배치 후보에서 제외된다.
   위치/크기/회계 메타데이터만 저장(내용·키 미저장). UDP 랑데부(`rendezvous.py`,
   옵트인)로 홀펀칭 보조.
 

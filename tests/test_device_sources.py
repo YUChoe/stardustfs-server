@@ -6,23 +6,21 @@ from httpx import AsyncClient
 
 import aiosqlite
 
-from app.security import create_access_token, hash_password
+
+from tests.helpers import device_headers_for, make_device, make_user
 
 
-async def _register(client: AsyncClient, headers: dict, name: str) -> str:
-    resp = await client.post(
-        "/devices",
-        json={"name": name, "os": "Linux", "connection_address": "10.0.0.1:9000"},
-        headers=headers,
-    )
-    assert resp.status_code == 201
-    return resp.json()["id"]
+async def _register(db: aiosqlite.Connection, user_id: str, name: str) -> str:
+    return await make_device(db, user_id, name=name, os="Linux")
 
 
 @pytest.mark.asyncio
-async def test_report_and_list_sources(client: AsyncClient, auth_headers: dict):
+async def test_report_and_list_sources(
+    client: AsyncClient, db: aiosqlite.Connection, auth_user_id: str
+):
     """신고한 소스가 조회에 device 정보와 함께 나타난다."""
-    dev_id = await _register(client, auth_headers, "PC-A")
+    dev_id = await _register(db, auth_user_id, "PC-A")
+    auth_headers = await device_headers_for(db, auth_user_id, dev_id)
     resp = await client.put(
         f"/devices/{dev_id}/sources",
         json={"sources": [
@@ -49,10 +47,11 @@ async def test_report_and_list_sources(client: AsyncClient, auth_headers: dict):
 
 @pytest.mark.asyncio
 async def test_source_state_reported_and_defaulted(
-    client: AsyncClient, auth_headers: dict
+    client: AsyncClient, db: aiosqlite.Connection, auth_user_id: str
 ):
     """state를 신고하면 조회에 반영되고, 미전송(구버전)이면 'ready'로 기본 처리된다."""
-    dev_id = await _register(client, auth_headers, "PC-A")
+    dev_id = await _register(db, auth_user_id, "PC-A")
+    auth_headers = await device_headers_for(db, auth_user_id, dev_id)
     resp = await client.put(
         f"/devices/{dev_id}/sources",
         json={"sources": [
@@ -71,9 +70,12 @@ async def test_source_state_reported_and_defaulted(
 
 
 @pytest.mark.asyncio
-async def test_report_replaces_previous(client: AsyncClient, auth_headers: dict):
+async def test_report_replaces_previous(
+    client: AsyncClient, db: aiosqlite.Connection, auth_user_id: str
+):
     """재신고는 전량 교체(멱등)된다."""
-    dev_id = await _register(client, auth_headers, "PC-A")
+    dev_id = await _register(db, auth_user_id, "PC-A")
+    auth_headers = await device_headers_for(db, auth_user_id, dev_id)
     await client.put(
         f"/devices/{dev_id}/sources",
         json={"sources": [{"source_id": "old", "type": "loopback",
@@ -94,30 +96,27 @@ async def test_report_replaces_previous(client: AsyncClient, auth_headers: dict)
 async def test_report_unknown_device_rejected(
     client: AsyncClient, auth_headers: dict
 ):
-    """존재하지 않는 device 신고는 404."""
+    """토큰 device_id 가 아닌(존재하지 않는) device 신고는 403 device_mismatch."""
     resp = await client.put(
         "/devices/nonexistent/sources",
         json={"sources": []},
         headers=auth_headers,
     )
-    assert resp.status_code == 404
+    assert resp.status_code == 403
+    assert resp.json()["code"] == "device_mismatch"
 
 
 @pytest.mark.asyncio
-async def test_ownership_isolation(client: AsyncClient, auth_headers: dict,
-                                   db: aiosqlite.Connection):
+async def test_ownership_isolation(
+    client: AsyncClient, db: aiosqlite.Connection, auth_user_id: str
+):
     """다른 사용자의 device에는 신고할 수 없고, 조회는 본인 것만 반환한다."""
-    dev_id = await _register(client, auth_headers, "PC-A")
+    dev_id = await _register(db, auth_user_id, "PC-A")
 
-    # 두 번째 사용자
-    other_hash = hash_password("password456")
-    cur = await db.execute(
-        "INSERT INTO users (email, password_hash) VALUES (?, ?) RETURNING id",
-        ("other@example.com", other_hash),
-    )
-    other_id = (await cur.fetchone())["id"]
-    await db.commit()
-    other_headers = {"Authorization": f"Bearer {create_access_token({'sub': other_id})}"}
+    # 두 번째 사용자(자기 기기 토큰)
+    other_id = await make_user(db, "other@example.com")
+    other_dev = await _register(db, other_id, "other-pc")
+    other_headers = await device_headers_for(db, other_id, other_dev)
 
     # 타인이 내 device에 신고 시도 → 403
     resp = await client.put(
@@ -135,15 +134,16 @@ async def test_ownership_isolation(client: AsyncClient, auth_headers: dict,
 
 @pytest.mark.asyncio
 async def test_inventory_merges_devices_and_sources(
-    client: AsyncClient, auth_headers: dict
+    client: AsyncClient, db: aiosqlite.Connection, auth_user_id: str
 ):
     """인벤토리가 디바이스 목록과 소스를 한 번에 돌려준다.
 
     /devices와 /devices/sources를 따로 부르면 화면 하나에 왕복이 두 번 생긴다
     (GUI가 주기 폴링하므로 그만큼 반복된다).
     """
-    dev_a = await _register(client, auth_headers, "inv-a")
-    dev_b = await _register(client, auth_headers, "inv-b")
+    dev_a = await _register(db, auth_user_id, "inv-a")
+    dev_b = await _register(db, auth_user_id, "inv-b")
+    auth_headers = await device_headers_for(db, auth_user_id, dev_a)
     await client.put(
         f"/devices/{dev_a}/sources",
         json={"sources": [
@@ -174,10 +174,11 @@ async def test_inventory_merges_devices_and_sources(
 
 @pytest.mark.asyncio
 async def test_inventory_matches_separate_endpoints(
-    client: AsyncClient, auth_headers: dict
+    client: AsyncClient, db: aiosqlite.Connection, auth_user_id: str
 ):
     """인벤토리 결과가 기존 두 엔드포인트 조합과 일치한다."""
-    dev = await _register(client, auth_headers, "inv-c")
+    dev = await _register(db, auth_user_id, "inv-c")
+    auth_headers = await device_headers_for(db, auth_user_id, dev)
     await client.put(
         f"/devices/{dev}/sources",
         json={"sources": [
@@ -207,18 +208,19 @@ async def test_inventory_matches_separate_endpoints(
 
 @pytest.mark.asyncio
 async def test_inventory_is_owner_scoped(
-    client: AsyncClient, auth_headers: dict, db: aiosqlite.Connection
+    client: AsyncClient, db: aiosqlite.Connection, auth_user_id: str
 ):
     """남의 디바이스·소스는 인벤토리에 들어오지 않는다."""
-    mine = await _register(client, auth_headers, "inv-mine")
+    mine = await _register(db, auth_user_id, "inv-mine")
+    auth_headers = await device_headers_for(db, auth_user_id, mine)
 
     await db.execute(
         "INSERT INTO users (id, email, password_hash) VALUES (?, ?, ?)",
-        ("other-user", "other-inv@example.com", hash_password("pw12345678")),
+        ("other-user", "other-inv@example.com", "x"),
     )
     await db.execute(
-        "INSERT INTO devices (id, user_id, name, os, connection_address) "
-        "VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO devices (id, user_id, name, os, connection_address, "
+        "enrolled_at) VALUES (?, ?, ?, ?, ?, datetime('now'))",
         ("other-dev", "other-user", "theirs", "Linux", "10.0.0.9:9000"),
     )
     await db.execute(
@@ -236,8 +238,31 @@ async def test_inventory_is_owner_scoped(
 
 @pytest.mark.asyncio
 async def test_inventory_empty_without_devices(
-    client: AsyncClient, auth_headers: dict
+    client: AsyncClient, web_headers: dict
 ):
-    r = await client.get("/devices/inventory", headers=auth_headers)
+    r = await client.get("/devices/inventory", headers=web_headers)
     assert r.status_code == 200
     assert r.json()["devices"] == []
+
+
+@pytest.mark.asyncio
+async def test_pending_and_revoked_devices_hidden_from_sources_and_inventory(
+    client: AsyncClient, db: aiosqlite.Connection, auth_user_id: str
+):
+    """등록 대기·폐기 기기는 소스 목록과 인벤토리에서 빠진다."""
+    active = await _register(db, auth_user_id, "act")
+    pending = await make_device(db, auth_user_id, name="pend", enrolled=False)
+    revoked = await _register(db, auth_user_id, "rev")
+    await db.execute("UPDATE devices SET revoked_at = datetime('now') WHERE id = ?", (revoked,))
+    for dev in (active, pending, revoked):
+        await db.execute(
+            "INSERT INTO device_sources (device_id, source_id, type) VALUES (?, 's', 'loopback')",
+            (dev,),
+        )
+    await db.commit()
+    headers = await device_headers_for(db, auth_user_id, active)
+
+    sources = (await client.get("/devices/sources", headers=headers)).json()
+    assert [s["device_id"] for s in sources] == [active]
+    inventory = (await client.get("/devices/inventory", headers=headers)).json()
+    assert [d["id"] for d in inventory["devices"]] == [active]

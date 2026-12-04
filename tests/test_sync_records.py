@@ -159,14 +159,69 @@ async def test_records_404_when_legacy_blob_only(
     client: AsyncClient, auth_headers: dict
 ):
     """기존 전체 blob만 있는 user는 레코드 다운로드에 404 (blob 경로 폴백 유도)."""
-    # blob 업로드로 레거시 상태 생성
+    # blob 업로드로 blob 모드 상태 생성
     await client.put(
         "/sync/metadata",
         content=b"legacy-blob",
-        headers={**auth_headers, "Content-Type": "application/octet-stream"},
+        headers={**auth_headers, "Content-Type": "application/octet-stream",
+                 "X-Base-Version": "0"},
     )
     resp = await client.get("/sync/metadata/records", headers=auth_headers)
     assert resp.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_records_put_404_for_blob_user_and_blob_untouched(
+    client: AsyncClient, auth_headers: dict
+):
+    """리뷰 PoC "PUT records (blob user)": blob 사용자의 records PUT 은 404 이고
+    blob 데이터와 version 은 그대로다(S-M3)."""
+    await client.put(
+        "/sync/metadata",
+        content=b"blob-data",
+        headers={**auth_headers, "Content-Type": "application/octet-stream",
+                 "X-Base-Version": "0"},
+    )
+    resp = await client.put(
+        "/sync/metadata/records",
+        json={"base_version": 1,
+              "records": [{"record_id": "A", "encrypted_record": _b64(b"a")}]},
+        headers=auth_headers,
+    )
+    assert resp.status_code == 404
+    dl = await client.get("/sync/metadata", headers=auth_headers)
+    assert dl.content == b"blob-data"
+    assert dl.headers["X-Metadata-Version"] == "1"
+
+
+@pytest.mark.asyncio
+async def test_records_base_zero_conflicts_when_data_exists(
+    client: AsyncClient, auth_headers: dict
+):
+    """base_version=0 은 생성 전용: 데이터가 있으면 409 metadata_exists."""
+    body = {"base_version": 0,
+            "records": [{"record_id": "A", "encrypted_record": _b64(b"a")}]}
+    assert (await client.put(
+        "/sync/metadata/records", json=body, headers=auth_headers)).status_code == 200
+    resp = await client.put("/sync/metadata/records", json=body, headers=auth_headers)
+    assert resp.status_code == 409
+    assert resp.json()["code"] == "metadata_exists"
+
+
+@pytest.mark.asyncio
+async def test_records_status_reports_version_and_mode(
+    client: AsyncClient, auth_headers: dict
+):
+    """records 사용자도 status 에 version 이 보인다."""
+    await client.put(
+        "/sync/metadata/records",
+        json={"base_version": 0,
+              "records": [{"record_id": "A", "encrypted_record": _b64(b"a")}]},
+        headers=auth_headers,
+    )
+    data = (await client.get("/sync/metadata/status", headers=auth_headers)).json()
+    assert data["version"] == 1
+    assert data["mode"] == "records"
 
 
 @pytest.mark.asyncio

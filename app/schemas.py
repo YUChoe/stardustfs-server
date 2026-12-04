@@ -51,10 +51,84 @@ class VerifyRequest(BaseModel):
 
 
 class VerifyResponse(BaseModel):
-    """토큰 검증 응답."""
+    """토큰 검증 응답. Peer_Token 만 valid=true 이고 나머지 필드가 채워진다."""
 
     valid: bool
     user_id: str | None = None
+    kind: str | None = None
+    device_id: str | None = None
+    holder_device_id: str | None = None
+    scope: list[str] | None = None
+    chunk_id: str | None = None
+    exp: int | None = None
+
+
+class PeerTokenRequest(BaseModel):
+    """피어 토큰 발급 요청(Device_Token)."""
+
+    holder_device_id: str = Field(min_length=1)
+    scope: list[str] = Field(min_length=1)
+    chunk_id: str | None = Field(default=None, min_length=1)
+
+
+class PeerTokenResponse(BaseModel):
+    """피어 토큰 발급 응답."""
+
+    token: str
+    expires_in: int
+    holder_device_id: str
+    scope: list[str]
+
+
+class DeviceMigrateRequest(BaseModel):
+    """기존 클라이언트 이행 요청. Legacy refresh 토큰만 받는다."""
+
+    refresh_token: str
+    name: str = Field(min_length=1)
+    os: str
+    connection_address: str
+
+
+class KeyBackupInfo(BaseModel):
+    """계정의 키 백업 상태(등록 응답용)."""
+
+    exists: bool
+    version: int | None = None
+    sha256: str | None = None
+    format: int | None = None
+
+
+class MetadataInfo(BaseModel):
+    """계정의 메타데이터 모드와 현재 버전(등록 응답용)."""
+
+    mode: str
+    version: int
+
+
+class EnrollRequest(BaseModel):
+    """등록 코드 교환 요청."""
+
+    code: str = Field(min_length=1, max_length=64)
+    client_nonce: str = Field(min_length=1, max_length=128)
+    os: str = Field(default="", max_length=100)
+    connection_address: str = Field(default="", max_length=500)
+    client_version: str | None = Field(default=None, max_length=64)
+    # 피어 mTLS 확장용 예약 필드. 형식만 검증하고 저장·사용하지 않는다.
+    device_public_key: str | None = Field(default=None, max_length=4096)
+
+
+class EnrollResponse(BaseModel):
+    """등록·이행 응답: 기기 토큰 쌍과 키·메타데이터 상태."""
+
+    device_id: str
+    user_id: str
+    device_name: str
+    access_token: str
+    refresh_token: str
+    token_type: str = "bearer"
+    expires_in: int = 900
+    key_backup: KeyBackupInfo
+    metadata: MetadataInfo
 
 
 class UserResponse(BaseModel):
@@ -69,11 +143,17 @@ class UserResponse(BaseModel):
 
 
 class DeviceCreateRequest(BaseModel):
-    """디바이스 등록 요청."""
+    """웹 디바이스 생성 요청. os/주소는 등록 시 기기가 채운다."""
 
-    name: str = Field(min_length=1)
-    os: str
-    connection_address: str
+    name: str = Field(min_length=1, max_length=100)
+
+
+class DeviceCodeResponse(BaseModel):
+    """디바이스 생성·재등록 코드 발급 응답. 코드 원문은 이 응답에서만 볼 수 있다."""
+
+    device_id: str
+    code: str
+    expires_at: datetime
 
 
 class DeviceResponse(BaseModel):
@@ -86,6 +166,10 @@ class DeviceResponse(BaseModel):
     is_online: bool
     last_heartbeat: datetime
     created_at: datetime
+    # pending(등록 대기) | active | revoked
+    status: str = "active"
+    enrolled_at: str | None = None
+    revoked_at: str | None = None
 
 
 class HeartbeatRequest(BaseModel):
@@ -249,6 +333,7 @@ class RelayRequestBody(BaseModel):
     target_device_id: str
     op: str
     payload: dict
+    # 서버가 무시한다. 있고 토큰 device_id 와 다르면 403 이다.
     requester_device_id: str | None = None
 
 
@@ -264,7 +349,9 @@ class RelayPolled(BaseModel):
     request_id: str
     op: str
     payload: dict
+    # 서버가 인증한 요청자 신원(요청자가 정할 수 없다).
     requester_device_id: str | None = None
+    requester_user_id: str | None = None
 
 
 class RelayResponseBody(BaseModel):

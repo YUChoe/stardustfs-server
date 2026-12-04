@@ -9,7 +9,7 @@ import logging
 import aiosqlite
 from fastapi import APIRouter, Depends
 
-from app.dependencies import get_current_user, get_db
+from app.dependencies import Principal, get_db, require, require_own_device
 from app.schemas import (
     ShareCreateRequest,
     ShareCreateResponse,
@@ -27,16 +27,18 @@ router = APIRouter(prefix="/shares", tags=["shares"])
 @router.post("", response_model=ShareCreateResponse)
 async def create_share(
     body: ShareCreateRequest,
-    current_user: dict = Depends(get_current_user),
+    principal: Principal = Depends(require("device")),
     db: aiosqlite.Connection = Depends(get_db),
 ):
     """공유 토큰 발급 (소유자 인증 필요).
 
-    device_id가 요청자의 소유인지 검증한다 (소유 아니면 403).
+    본인 기기(토큰 device_id)에 대해서만 발급한다(아니면 403 device_mismatch).
+    physical_path 는 기기만 아는 값이라 다른 기기 이름으로 만들 수 없게 한다.
     """
+    require_own_device(principal, body.device_id)
     service = ShareService(db)
     result = await service.create_share(
-        owner_user_id=current_user["id"],
+        owner_user_id=principal.user_id,
         device_id=body.device_id,
         physical_path=body.physical_path,
         expires_in_seconds=body.expires_in_seconds,
@@ -50,7 +52,7 @@ async def create_share(
 @router.get("/{token}", response_model=ShareInfoResponse)
 async def get_share(
     token: str,
-    current_user: dict = Depends(get_current_user),
+    principal: Principal = Depends(require("device")),
     db: aiosqlite.Connection = Depends(get_db),
 ):
     """공유 토큰 조회 (수신자 인증 필요). physical_path는 노출하지 않는다.

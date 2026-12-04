@@ -1,195 +1,236 @@
-"""Metadata and key backup synchronisation logic."""
+"""Metadata synchronisation logic (blob 모드와 records 모드).
+
+두 모드는 `metadata_version` 의 사용자별 단일 카운터와 모드(`none|blob|records`)
+를 공유한다. 첫 쓰기가 모드를 정하고 이후 바꾸지 않는다. 모든 쓰기는 이 카운터에
+대한 조건부 UPDATE(CAS)로 직렬화한다.
+"""
 from __future__ import annotations
 
 import logging
+import sqlite3
 
 import aiosqlite
 
-from app.exceptions import BackupNotFoundError
+from app.config import get_settings
+from app.exceptions import (
+    BackupNotFoundError,
+    MetadataExistsError,
+    MetadataVersionConflictError,
+    StardustException,
+)
 
 logger = logging.getLogger(__name__)
 
 
 class SyncService:
-    """메타데이터/키 백업 업로드/다운로드 관리."""
+    """메타데이터 업로드/다운로드/보관 관리."""
 
     def __init__(self, db: aiosqlite.Connection) -> None:
         self.db = db
 
-    async def upload_metadata(
-        self, user_id: str, blob: bytes, base_version: int | None = None
-    ) -> int:
-        """메타데이터 blob 저장 (user_id당 1개만 유지). 새 version 반환.
+    # --- 공통 상태 ---
 
-        UNIQUE(user_id, version) 인덱스를 이용한 원자적 낙관적 잠금(CAS)을 적용한다.
-        명시적 version으로 INSERT하므로, 동시에 같은 version을 쓰려는 두 요청 중
-        하나는 DB 레벨에서 UNIQUE 위반으로 실패한다 (연결 분리와 무관하게 원자적).
-
-        Args:
-            user_id: 사용자 ID.
-            blob: 암호화된 metadata DB blob.
-            base_version: 클라이언트가 기반한 서버 version (CAS).
-                None이면 현재 최대 version 기준으로 강제 기록(force, 하위 호환).
-                값이 주어지면 new_version = base_version + 1로 기록을 시도하고,
-                이미 그 version이 존재하면 MetadataVersionConflictError(409).
-
-        Returns:
-            새로 기록된 version.
-
-        Raises:
-            MetadataVersionConflictError: base_version 기반 기록이 충돌(다른 디바이스 선점).
-        """
-        import sqlite3
-
-        from app.exceptions import MetadataVersionConflictError
-
-        # 현재 최대 version 조회
+    async def _state(self, user_id: str) -> tuple[int, str, int]:
+        """(current_version, mode, history_floor). 행이 없으면 (0, 'none', 0)."""
         cursor = await self.db.execute(
-            "SELECT MAX(version) as max_ver FROM metadata_backups WHERE user_id = ?",
+            "SELECT current_version, mode, history_floor FROM metadata_version "
+            "WHERE user_id = ?",
             (user_id,),
         )
         row = await cursor.fetchone()
-        current_version = row["max_ver"] if row["max_ver"] is not None else 0
+        if row is None:
+            return 0, "none", 0
+        return int(row["current_version"]), row["mode"], int(row["history_floor"])
 
-        if base_version is not None:
-            # 낙관적 잠금: 클라이언트 기반 버전 다음 번호로만 기록 허용
-            if base_version != current_version:
-                logger.warning(
-                    "Metadata CAS conflict for user %s: base=%s, current=%s",
-                    user_id, base_version, current_version,
-                )
-                raise MetadataVersionConflictError(current_version)
-            new_version = base_version + 1
-        else:
-            new_version = current_version + 1
+    async def _ensure_row(self, user_id: str) -> None:
+        await self.db.execute(
+            "INSERT OR IGNORE INTO metadata_version (user_id) VALUES (?)", (user_id,)
+        )
 
-        # 명시적 version으로 INSERT — UNIQUE(user_id, version) 위반 시 동시 충돌
-        try:
-            await self.db.execute(
-                "INSERT INTO metadata_backups (user_id, encrypted_blob, version) "
-                "VALUES (?, ?, ?)",
-                (user_id, blob, new_version),
-            )
-        except sqlite3.IntegrityError:
-            # 다른 요청이 동일 version을 선점함 → CAS 충돌
-            await self.db.rollback()
+    async def _fail_conflict(
+        self, user_id: str, base_version: int
+    ) -> StardustException:
+        """쓰기를 되돌리고 현재 상태에 맞는 409 예외를 만든다."""
+        await self.db.rollback()
+        current, mode, _ = await self._state(user_id)
+        if base_version == 0 and current > 0:
+            return MetadataExistsError(current, mode)
+        return MetadataVersionConflictError(current, mode)
+
+    async def get_current_version(self, user_id: str) -> int:
+        """현재 통합 메타데이터 version. 데이터가 없으면 0."""
+        return (await self._state(user_id))[0]
+
+    async def get_mode(self, user_id: str) -> str:
+        return (await self._state(user_id))[1]
+
+    async def records_supported(self, user_id: str) -> bool:
+        """레코드 모드 사용 가능 여부. blob 모드 사용자는 False(404 로 폴백 유도)."""
+        return (await self._state(user_id))[1] in ("none", "records")
+
+    async def get_metadata_status(self, user_id: str) -> dict:
+        """메타데이터 상태: version, mode, uploaded_at. 데이터가 없으면 version=None."""
+        current, mode, _ = await self._state(user_id)
+        if current == 0:
+            return {"version": None, "mode": mode, "uploaded_at": None}
+        if mode == "blob":
             cursor = await self.db.execute(
-                "SELECT MAX(version) as max_ver FROM metadata_backups "
+                "SELECT uploaded_at FROM metadata_backups "
+                "WHERE user_id = ? AND version = ?",
+                (user_id, current),
+            )
+        else:
+            cursor = await self.db.execute(
+                "SELECT MAX(updated_at) AS uploaded_at FROM metadata_records "
                 "WHERE user_id = ?",
                 (user_id,),
             )
-            row = await cursor.fetchone()
-            latest = row["max_ver"] if row["max_ver"] is not None else 0
-            logger.warning(
-                "Metadata CAS race for user %s: version %s already taken (latest=%s)",
-                user_id, new_version, latest,
-            )
-            raise MetadataVersionConflictError(latest)
+        row = await cursor.fetchone()
+        return {
+            "version": current, "mode": mode,
+            "uploaded_at": row["uploaded_at"] if row is not None else None,
+        }
 
-        # user_id당 1개만 유지: 방금 기록한 version보다 낮은 행 정리
-        await self.db.execute(
-            "DELETE FROM metadata_backups WHERE user_id = ? AND version < ?",
-            (user_id, new_version),
-        )
-        await self.db.commit()
+    # --- blob 모드 ---
+
+    async def upload_metadata(
+        self,
+        user_id: str,
+        blob: bytes,
+        base_version: int,
+        device_id: str | None = None,
+    ) -> int:
+        """메타데이터 blob 을 조건부로 기록한다. 새 version 반환.
+
+        `base_version=0` 은 생성 전용(데이터가 있으면 409 metadata_exists)이고,
+        n 은 현재 version 이 n 일 때만 n+1 을 기록한다. records 모드 사용자는 409
+        mode_mismatch 다. 기록 후 최근 metadata_keep_versions 개만 남긴다.
+
+        Raises:
+            MetadataExistsError, MetadataVersionConflictError, StardustException
+        """
+        try:
+            await self._ensure_row(user_id)
+            current, mode, _ = await self._state(user_id)
+            if mode == "records":
+                await self.db.rollback()
+                raise StardustException(
+                    409, "Metadata is stored in records mode", code="mode_mismatch",
+                    current_version=current, mode=mode,
+                )
+            if base_version != current:
+                raise await self._fail_conflict(user_id, base_version)
+
+            new_version = base_version + 1
+            cas = await self.db.execute(
+                "UPDATE metadata_version SET current_version = ?, mode = 'blob' "
+                "WHERE user_id = ? AND current_version = ? "
+                "AND mode IN ('none', 'blob')",
+                (new_version, user_id, base_version),
+            )
+            if cas.rowcount == 0:
+                raise await self._fail_conflict(user_id, base_version)
+
+            try:
+                await self.db.execute(
+                    "INSERT INTO metadata_backups "
+                    "(user_id, encrypted_blob, version, uploaded_by_device_id) "
+                    "VALUES (?, ?, ?, ?)",
+                    (user_id, blob, new_version, device_id),
+                )
+            except sqlite3.IntegrityError:
+                raise await self._fail_conflict(user_id, base_version)
+
+            # 최근 N개만 보관(개수 기준). 오래된 버전은 410 으로 응답한다.
+            await self.db.execute(
+                "DELETE FROM metadata_backups WHERE user_id = ? AND version NOT IN "
+                "(SELECT version FROM metadata_backups WHERE user_id = ? "
+                "ORDER BY version DESC LIMIT ?)",
+                (user_id, user_id, get_settings().metadata_keep_versions),
+            )
+            await self.db.commit()
+        except StardustException:
+            raise
+        except Exception:
+            await self.db.rollback()
+            raise
 
         logger.info(f"Metadata uploaded for user {user_id}, version={new_version}")
         return new_version
 
-    async def download_metadata(self, user_id: str) -> tuple:
-        """최신 메타데이터 blob + version 반환.
-
-        Returns:
-            tuple of (blob: bytes, version: int)
+    async def download_metadata(
+        self, user_id: str, version: int | None = None
+    ) -> tuple[bytes, int]:
+        """최신 또는 지정 버전의 blob 과 version 을 반환한다.
 
         Raises:
-            BackupNotFoundError: 백업 미존재
+            BackupNotFoundError: 백업 미존재(또는 보관 범위 위의 버전)
+            StardustException: 정리된 버전이면 410 `version_not_retained`
         """
+        if version is None:
+            cursor = await self.db.execute(
+                "SELECT encrypted_blob, version FROM metadata_backups "
+                "WHERE user_id = ? ORDER BY version DESC LIMIT 1",
+                (user_id,),
+            )
+        else:
+            cursor = await self.db.execute(
+                "SELECT encrypted_blob, version FROM metadata_backups "
+                "WHERE user_id = ? AND version = ?",
+                (user_id, version),
+            )
+        row = await cursor.fetchone()
+        if row is not None:
+            return bytes(row["encrypted_blob"]), int(row["version"])
+
+        if version is not None:
+            cursor = await self.db.execute(
+                "SELECT MIN(version) AS oldest FROM metadata_backups WHERE user_id = ?",
+                (user_id,),
+            )
+            oldest = (await cursor.fetchone())["oldest"]
+            if oldest is not None and version < oldest:
+                raise StardustException(
+                    410, "Metadata version is no longer retained",
+                    code="version_not_retained", oldest_retained_version=oldest,
+                )
+        raise BackupNotFoundError("Metadata")
+
+    async def list_versions(self, user_id: str) -> dict:
+        """보관 중인 버전 목록. records 모드는 복원 가능한 최소 버전을 알린다."""
+        current, mode, floor = await self._state(user_id)
+        if mode == "records":
+            return {
+                "mode": mode, "current_version": current,
+                "restorable_from_version": floor,
+            }
         cursor = await self.db.execute(
-            "SELECT encrypted_blob, version FROM metadata_backups "
-            "WHERE user_id = ? ORDER BY version DESC LIMIT 1",
+            "SELECT version, uploaded_at, LENGTH(encrypted_blob) AS size, "
+            "uploaded_by_device_id FROM metadata_backups "
+            "WHERE user_id = ? ORDER BY version DESC",
             (user_id,),
         )
-        row = await cursor.fetchone()
+        return {
+            "mode": mode,
+            "current_version": current,
+            "versions": [
+                {
+                    "version": int(r["version"]),
+                    "uploaded_at": r["uploaded_at"],
+                    "size": int(r["size"]),
+                    "uploaded_by_device_id": r["uploaded_by_device_id"],
+                }
+                for r in await cursor.fetchall()
+            ],
+        }
 
-        if row is None:
-            raise BackupNotFoundError("Metadata")
-
-        return (bytes(row["encrypted_blob"]), row["version"])
-
-    async def get_metadata_status(self, user_id: str) -> dict:
-        """메타데이터 백업 상태 조회 (version, uploaded_at).
-
-        Returns:
-            dict with version, uploaded_at. 백업 없으면 None 값.
-        """
-        cursor = await self.db.execute(
-            "SELECT version, uploaded_at FROM metadata_backups "
-            "WHERE user_id = ? ORDER BY version DESC LIMIT 1",
-            (user_id,),
-        )
-        row = await cursor.fetchone()
-
-        if row is None:
-            return {"version": None, "uploaded_at": None}
-
-        return {"version": row["version"], "uploaded_at": row["uploaded_at"]}
-
-    async def get_current_version(self, user_id: str) -> int:
-        """현재 메타데이터 version을 반환한다. 백업이 없으면 0.
-
-        전체 blob(metadata_backups)과 레코드 카운터(metadata_version) 중 큰 값을
-        반환한다. 두 동기화 모드가 동일한 단조 증가 version 네임스페이스를 공유하므로
-        롱폴링(wait)도 레코드 모드 변경을 정확히 감지한다.
-        """
-        return await self._effective_version(user_id)
-
-    async def _effective_version(self, user_id: str) -> int:
-        """blob version과 레코드 카운터 version 중 큰 값(통합 version)."""
-        cursor = await self.db.execute(
-            "SELECT "
-            "COALESCE((SELECT MAX(version) FROM metadata_backups "
-            "WHERE user_id = ?), 0) AS bv, "
-            "COALESCE((SELECT current_version FROM metadata_version "
-            "WHERE user_id = ?), 0) AS mv",
-            (user_id, user_id),
-        )
-        row = await cursor.fetchone()
-        return max(int(row["bv"]), int(row["mv"]))
-
-    async def records_supported(self, user_id: str) -> bool:
-        """레코드 모드 사용 가능 여부.
-
-        레코드/카운터가 이미 있으면 True. 아무 데이터도 없으면(신규 user) True로
-        초기 동기화를 허용한다. 기존 전체 blob만 있는 user는 False를 반환해
-        클라이언트가 전체 blob 경로로 초기화하도록 한다(점진 전환).
-        """
-        cursor = await self.db.execute(
-            "SELECT "
-            "(SELECT COUNT(*) FROM metadata_records WHERE user_id = ?) AS rec, "
-            "(SELECT COUNT(*) FROM metadata_version WHERE user_id = ?) AS ver",
-            (user_id, user_id),
-        )
-        row = await cursor.fetchone()
-        if row["rec"] > 0 or row["ver"] > 0:
-            return True
-        cursor = await self.db.execute(
-            "SELECT COUNT(*) AS c FROM metadata_backups WHERE user_id = ?",
-            (user_id,),
-        )
-        row = await cursor.fetchone()
-        return int(row["c"]) == 0
+    # --- records 모드 ---
 
     async def download_records(
         self, user_id: str, since: int
     ) -> tuple[int, list[dict]]:
-        """record_version > since 인 레코드와 현재 통합 version을 반환한다.
-
-        Returns:
-            (current_version, records). records는 record_id/record_version/
-            encrypted_record(bytes)를 담은 dict 목록.
-        """
-        version = await self._effective_version(user_id)
+        """record_version > since 인 레코드와 현재 통합 version을 반환한다."""
+        version = await self.get_current_version(user_id)
         cursor = await self.db.execute(
             "SELECT record_id, encrypted_record, record_version "
             "FROM metadata_records WHERE user_id = ? AND record_version > ? "
@@ -216,97 +257,141 @@ class SyncService:
     ) -> int:
         """레코드 배치를 업서트하고 purge를 적용한다 (단일 트랜잭션 CAS).
 
-        base_version이 현재 통합 version과 일치할 때만 기록을 허용한다.
-        metadata_version 행이 없으면 기존 blob version을 이어받아 seed한 뒤
-        조건부 UPDATE로 CAS를 원자적으로 수행한다(동시 업로드 중 하나만 성공).
-
-        Args:
-            records: {record_id, encrypted_record(bytes)} 목록.
-            purge_ids: 제거할 record_id 목록.
+        업서트·purge 직전 행은 `metadata_records_history` 로 복사한다. blob 모드
+        사용자는 404(클라이언트가 blob 경로로 폴백), `base_version=0` 인데 데이터가
+        있으면 409 metadata_exists, 그 밖의 불일치는 409 version_conflict 다.
 
         Returns:
             새 통합 version.
-
-        Raises:
-            MetadataVersionConflictError: base_version이 현재 version과 불일치.
         """
-        from app.exceptions import MetadataVersionConflictError
+        try:
+            await self._ensure_row(user_id)
+            current, mode, _ = await self._state(user_id)
+            if mode == "blob":
+                await self.db.rollback()
+                raise StardustException(
+                    404, "Record-level metadata sync not available"
+                )
+            if base_version != current:
+                raise await self._fail_conflict(user_id, base_version)
 
-        # metadata_version 행이 없으면 기존 blob version을 이어받아 seed(멱등).
-        await self.db.execute(
-            "INSERT OR IGNORE INTO metadata_version (user_id, current_version) "
-            "SELECT ?, COALESCE("
-            "(SELECT MAX(version) FROM metadata_backups WHERE user_id = ?), 0)",
-            (user_id, user_id),
-        )
+            new_version = base_version + 1
+            cas = await self.db.execute(
+                "UPDATE metadata_version SET current_version = ?, mode = 'records' "
+                "WHERE user_id = ? AND current_version = ? "
+                "AND mode IN ('none', 'records')",
+                (new_version, user_id, base_version),
+            )
+            if cas.rowcount == 0:
+                raise await self._fail_conflict(user_id, base_version)
 
-        new_version = base_version + 1
-        cursor = await self.db.execute(
-            "UPDATE metadata_version SET current_version = ? "
-            "WHERE user_id = ? AND current_version = ?",
-            (new_version, user_id, base_version),
-        )
-        if cursor.rowcount == 0:
-            # CAS 충돌: 다른 디바이스가 먼저 올렸거나 base_version이 어긋남
+            for rec in records:
+                await self._archive_record(user_id, rec["record_id"], new_version, 0)
+                await self.db.execute(
+                    "INSERT INTO metadata_records "
+                    "(user_id, record_id, encrypted_record, record_version) "
+                    "VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(user_id, record_id) DO UPDATE SET "
+                    "encrypted_record = excluded.encrypted_record, "
+                    "record_version = excluded.record_version, "
+                    "updated_at = datetime('now')",
+                    (user_id, rec["record_id"], rec["encrypted_record"], new_version),
+                )
+
+            for record_id in purge_ids:
+                await self._archive_record(user_id, record_id, new_version, 1)
+                await self.db.execute(
+                    "DELETE FROM metadata_records WHERE user_id = ? AND record_id = ?",
+                    (user_id, record_id),
+                )
+
+            await self._trim_record_history(user_id)
+            await self.db.commit()
+        except StardustException:
+            raise
+        except Exception:
             await self.db.rollback()
-            current = await self._effective_version(user_id)
-            logger.warning(
-                "Records CAS conflict for user %s: base=%s, current=%s",
-                user_id, base_version, current,
-            )
-            raise MetadataVersionConflictError(current)
+            raise
 
-        for rec in records:
-            await self.db.execute(
-                "INSERT INTO metadata_records "
-                "(user_id, record_id, encrypted_record, record_version) "
-                "VALUES (?, ?, ?, ?) "
-                "ON CONFLICT(user_id, record_id) DO UPDATE SET "
-                "encrypted_record = excluded.encrypted_record, "
-                "record_version = excluded.record_version, "
-                "updated_at = datetime('now')",
-                (user_id, rec["record_id"], rec["encrypted_record"], new_version),
-            )
-
-        for record_id in purge_ids:
-            await self.db.execute(
-                "DELETE FROM metadata_records WHERE user_id = ? AND record_id = ?",
-                (user_id, record_id),
-            )
-
-        await self.db.commit()
         logger.info(
             "Records uploaded for user %s: %d upsert, %d purge, version=%d",
             user_id, len(records), len(purge_ids), new_version,
         )
         return new_version
 
-    async def upload_key(self, user_id: str, blob: bytes) -> None:
-        """암호화 키 blob 저장 (upsert)."""
-        # SQLite upsert: INSERT OR REPLACE
+    async def _archive_record(
+        self, user_id: str, record_id: str, new_version: int, purged: int
+    ) -> None:
+        """현재 행을 이력으로 복사한다. 이번 배치가 방금 쓴 행(같은 version)은 건너뛴다."""
         await self.db.execute(
-            "INSERT INTO key_backups (user_id, encrypted_blob) VALUES (?, ?) "
-            "ON CONFLICT(user_id) DO UPDATE SET "
-            "encrypted_blob = excluded.encrypted_blob, "
-            "uploaded_at = datetime('now')",
-            (user_id, blob),
+            "INSERT INTO metadata_records_history "
+            "(user_id, record_id, encrypted_record, record_version, "
+            "superseded_by_version, purged) "
+            "SELECT user_id, record_id, encrypted_record, record_version, ?, ? "
+            "FROM metadata_records "
+            "WHERE user_id = ? AND record_id = ? AND record_version < ?",
+            (new_version, purged, user_id, record_id, new_version),
         )
-        await self.db.commit()
-        logger.info(f"Key backup uploaded for user {user_id}")
 
-    async def download_key(self, user_id: str) -> bytes:
-        """암호화 키 blob 반환.
+    async def _trim_record_history(self, user_id: str) -> None:
+        """보관 기간이 지난 이력을 지우고 history_floor 를 올린다.
+
+        지운 행의 최대 superseded_by_version S 보다 작은 V 의 스냅샷에는 그 행이
+        필요하므로 floor 를 S 로 올려 V < S 를 410 으로 막는다.
+        """
+        window = f"-{get_settings().metadata_records_history_days} days"
+        cursor = await self.db.execute(
+            "SELECT MAX(superseded_by_version) AS top FROM metadata_records_history "
+            "WHERE user_id = ? AND superseded_at < datetime('now', ?)",
+            (user_id, window),
+        )
+        top = (await cursor.fetchone())["top"]
+        if top is None:
+            return
+        await self.db.execute(
+            "DELETE FROM metadata_records_history "
+            "WHERE user_id = ? AND superseded_at < datetime('now', ?)",
+            (user_id, window),
+        )
+        await self.db.execute(
+            "UPDATE metadata_version SET history_floor = MAX(history_floor, ?) "
+            "WHERE user_id = ?",
+            (top, user_id),
+        )
+
+    async def records_snapshot(self, user_id: str, version: int) -> tuple[int, list[dict]]:
+        """버전 V 직후의 레코드 집합. (current_version, records) 를 반환한다.
+
+        현재 행(record_version <= V) 과 이력 행(record_version <= V < superseded_by)
+        의 합이다. V < history_floor 이면 필요한 이력이 정리되었을 수 있어 410.
 
         Raises:
-            BackupNotFoundError: 백업 미존재
+            StardustException: records 모드가 아니거나 V 가 현재보다 크면 404,
+                정리된 구간이면 410 `version_not_retained`
         """
+        current, mode, floor = await self._state(user_id)
+        if mode != "records" or version > current:
+            raise StardustException(404, "Metadata snapshot not found")
+        if version < floor:
+            raise StardustException(
+                410, "Metadata snapshot is no longer retained",
+                code="version_not_retained", restorable_from_version=floor,
+            )
         cursor = await self.db.execute(
-            "SELECT encrypted_blob FROM key_backups WHERE user_id = ?",
-            (user_id,),
+            "SELECT record_id, record_version, encrypted_record "
+            "FROM metadata_records WHERE user_id = ? AND record_version <= ? "
+            "UNION ALL "
+            "SELECT record_id, record_version, encrypted_record "
+            "FROM metadata_records_history "
+            "WHERE user_id = ? AND record_version <= ? AND superseded_by_version > ? "
+            "ORDER BY record_id",
+            (user_id, version, user_id, version, version),
         )
-        row = await cursor.fetchone()
-
-        if row is None:
-            raise BackupNotFoundError("Key")
-
-        return bytes(row["encrypted_blob"])
+        return current, [
+            {
+                "record_id": r["record_id"],
+                "record_version": int(r["record_version"]),
+                "encrypted_record": bytes(r["encrypted_record"]),
+            }
+            for r in await cursor.fetchall()
+        ]

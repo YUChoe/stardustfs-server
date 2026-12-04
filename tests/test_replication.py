@@ -4,15 +4,17 @@ from __future__ import annotations
 import pytest
 from httpx import AsyncClient
 
+from app.security import decode_token
+from tests.helpers import device_headers_for, make_device, make_user
+
 
 async def _token(client: AsyncClient, email: str) -> str:
-    await client.post(
-        "/auth/register", json={"email": email, "password": "securepass123"}
-    )
-    resp = await client.post(
-        "/auth/login", json={"email": email, "password": "securepass123"}
-    )
-    return resp.json()["access_token"]
+    """사용자를 만들고 그 사용자의 기기 하나(tok-<email>)의 access 토큰을 돌려준다."""
+    db = client.test_db
+    user_id = await make_user(db, email)
+    device_id = await make_device(db, user_id, name=f"tok-{email}")
+    headers = await device_headers_for(db, user_id, device_id)
+    return headers["Authorization"].split(" ", 1)[1]
 
 
 def _h(token: str) -> dict:
@@ -25,13 +27,17 @@ async def _user_id(db, email: str) -> str:
     return (await cur.fetchone())["id"]
 
 
+def _own_device(token: str) -> str:
+    """토큰(기기 access)이 가리키는 기기의 device_id."""
+    return decode_token(token)["device_id"]
+
+
 async def _device(client: AsyncClient, token: str, name: str) -> str:
-    resp = await client.post(
-        "/devices",
-        json={"name": name, "os": "Linux", "connection_address": "127.0.0.1:9090"},
-        headers=_h(token),
+    """토큰 사용자의 등록 완료 기기를 추가로 만든다(토큰의 기기와는 별개)."""
+    user_id = decode_token(token)["sub"]
+    return await make_device(
+        client.test_db, user_id, name=name, connection_address="127.0.0.1:9090"
     )
-    return resp.json()["id"]
 
 
 @pytest.mark.asyncio
@@ -230,12 +236,26 @@ async def test_set_hosting_requires_own_device(client: AsyncClient):
     a = await _token(client, "rep-g@example.com")
     b = await _token(client, "rep-h@example.com")
     dev_b = await _device(client, b, "host-b")
-    # A가 B의 디바이스 사용량 보고 시도 → 404
+    # A가 B의 디바이스 사용량 보고 시도 → 403 device_mismatch
     r = await client.post(
         "/replication/hosting",
         json={"device_id": dev_b, "hosted_bytes": 100}, headers=_h(a),
     )
-    assert r.status_code == 404
+    assert r.status_code == 403
+    assert r.json()["code"] == "device_mismatch"
+    # 같은 사용자의 다른 기기도 토큰 device_id 와 다르면 거부
+    sibling = await _device(client, a, "sibling")
+    r = await client.post(
+        "/replication/hosting",
+        json={"device_id": sibling, "hosted_bytes": 100}, headers=_h(a),
+    )
+    assert r.status_code == 403
+    # 본인 기기는 허용
+    r = await client.post(
+        "/replication/hosting",
+        json={"device_id": _own_device(a), "hosted_bytes": 100}, headers=_h(a),
+    )
+    assert r.status_code == 200
 
 
 @pytest.mark.asyncio
@@ -248,7 +268,7 @@ async def test_usage_report_reconciles_hosted_bytes(client: AsyncClient, db):
     from app.services.replication_service import ReplicationService
 
     a = await _token(client, "rep-usage@example.com")
-    dev = await _device(client, a, "host-usage")
+    dev = _own_device(a)
     service = ReplicationService(db)
     await service.set_hosting_quota(dev, 1000)
     # 회계를 인위적으로 900으로 만든 뒤(가용 100), 실측 100을 보고 → 가용 900.
@@ -471,7 +491,7 @@ async def test_policy_returns_device_quota(client: AsyncClient, db):
     from app.services.replication_service import ReplicationService
 
     a = await _token(client, "quota-dev@example.com")
-    dev = await _device(client, a, "quota-host")
+    dev = _own_device(a)
     await ReplicationService(db).set_hosting_quota(dev, 12345678)
 
     r = await client.get(
@@ -487,7 +507,7 @@ async def test_policy_falls_back_to_default_quota(client: AsyncClient):
     from app.config import get_settings
 
     a = await _token(client, "quota-default@example.com")
-    dev = await _device(client, a, "quota-default-host")
+    dev = _own_device(a)
 
     r = await client.get(
         "/replication/policy", params={"device_id": dev}, headers=_h(a)
@@ -614,7 +634,7 @@ async def test_placement_excludes_device_with_no_free_source(
     """모든 소스에 이미 카피가 있는 기기는 후보에서 빠진다(같은 소스 중복 금지)."""
     owner = await _token(client, "exloc-owner@example.com")
     holder = await _token(client, "exloc-holder@example.com")
-    dev = await _device(client, holder, "exloc-holder-dev")
+    dev = _own_device(holder)
     await client.put(
         f"/devices/{dev}/sources",
         json={"sources": [
@@ -917,3 +937,42 @@ async def test_manifest_empty_for_unknown_file_ref(client: AsyncClient):
     r = await client.get("/replication/manifest/nosuchref", headers=_h(a))
     assert r.status_code == 200
     assert r.json()["chunks"] == []
+
+
+@pytest.mark.asyncio
+async def test_policy_device_id_must_be_own(client: AsyncClient):
+    """policy?device_id= 는 토큰의 기기만. 남의 기기 할당량은 볼 수 없다."""
+    a = await _token(client, "policy-own-a@example.com")
+    b = await _token(client, "policy-own-b@example.com")
+    r = await client.get(
+        "/replication/policy", params={"device_id": _own_device(b)}, headers=_h(a)
+    )
+    assert r.status_code == 403
+    assert r.json()["code"] == "device_mismatch"
+    ok = await client.get("/replication/policy", headers=_h(a))
+    assert ok.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_placement_excludes_pending_and_revoked_devices(
+    client: AsyncClient, db
+):
+    """등록 대기·폐기 기기는 배치 후보에서 빠진다."""
+    owner = await _token(client, "place-owner@example.com")
+    host = await _token(client, "place-host@example.com")
+    active = _own_device(host)
+    host_user = decode_token(host)["sub"]
+    pending = await make_device(db, host_user, name="pending-host", enrolled=False)
+    revoked = await _device(client, host, "revoked-host")
+    await db.execute(
+        "UPDATE devices SET revoked_at = datetime('now') WHERE id = ?", (revoked,)
+    )
+    await db.commit()
+
+    r = await client.post(
+        "/replication/placement", json={"size": 10, "count": 10}, headers=_h(owner)
+    )
+    ids = [h["device_id"] for h in r.json()["holders"]]
+    assert active in ids
+    assert pending not in ids
+    assert revoked not in ids

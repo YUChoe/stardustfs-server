@@ -13,7 +13,7 @@ from fastapi.staticfiles import StaticFiles
 from app.database import init_db
 from app.exceptions import StardustException
 from app.routers import (
-    auth, devices, pages, relay, replication, routing, shares, sync,
+    auth, devices, enroll, pages, relay, replication, routing, shares, sync,
 )
 
 
@@ -79,10 +79,11 @@ def setup_logging() -> None:
 setup_logging()
 
 
-def _verify_access_token(token: str) -> str | None:
-    """access JWT를 검증해 user_id(sub)를 반환한다. 실패 시 None.
+def _verify_access_token(token: str) -> tuple[str, str, str | None] | None:
+    """access JWT를 검증해 (user_id, audience, device_id)를 반환한다. 실패 시 None.
 
-    UDP 랑데부 서버용(HTTP 미들웨어 밖). DB 조회 없이 서명/만료만 본다.
+    UDP 랑데부 서버용(HTTP 미들웨어 밖). DB 조회 없이 서명/만료만 본다. aud 없는
+    Legacy 토큰은 audience를 알 수 없으므로 거부한다.
     """
     from app.security import decode_token
 
@@ -92,7 +93,11 @@ def _verify_access_token(token: str) -> str | None:
         return None
     if payload.get("type") != "access":
         return None
-    return payload.get("sub")
+    user_id = payload.get("sub")
+    audience = payload.get("aud")
+    if not user_id or audience not in ("web", "device"):
+        return None
+    return user_id, audience, payload.get("device_id")
 
 
 @asynccontextmanager
@@ -128,12 +133,13 @@ async def stardust_exception_handler(request: Request, exc: StardustException) -
     """커스텀 예외를 JSON 응답으로 변환."""
     return JSONResponse(
         status_code=exc.status_code,
-        content={"detail": exc.detail},
+        content=exc.body(),
     )
 
 
 # 라우터 등록
 app.include_router(auth.router)
+app.include_router(enroll.router)
 app.include_router(devices.router)
 app.include_router(sync.router)
 app.include_router(routing.router)

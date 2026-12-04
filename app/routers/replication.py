@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 
 import aiosqlite
 
-from app.dependencies import get_current_user, get_db
+from app.dependencies import Principal, get_db, require, require_own_device
 from app.config import get_settings
 from app.schemas import (
     ChunkInfo,
@@ -32,7 +32,7 @@ router = APIRouter(prefix="/replication", tags=["replication"])
 @router.get("/policy", response_model=ReplicationPolicy)
 async def get_policy(
     device_id: str | None = None,
-    current_user: dict = Depends(get_current_user),
+    principal: Principal = Depends(require("device")),
     db: aiosqlite.Connection = Depends(get_db),
 ):
     """리플리케이션·전송 정책을 반환한다(프로비저닝).
@@ -45,6 +45,7 @@ async def get_policy(
     settings = get_settings()
     service = ReplicationService(db)
     if device_id:
+        require_own_device(principal, device_id)
         quota = await service.get_hosting_quota(device_id)
     else:
         quota = settings.replication_default_hosting_quota_bytes
@@ -61,13 +62,14 @@ async def get_policy(
 @router.post("/hosting", status_code=status.HTTP_200_OK)
 async def set_hosting(
     body: HostingRequest,
-    current_user: dict = Depends(get_current_user),
+    principal: Principal = Depends(require("device")),
     db: aiosqlite.Connection = Depends(get_db),
 ):
-    """내 디바이스의 실제 호스팅 사용량을 보고한다(회계 정렬)."""
+    """내 디바이스의 실제 호스팅 사용량을 보고한다(회계 정렬). 본인 기기만."""
+    require_own_device(principal, body.device_id)
     service = ReplicationService(db)
     ok = await service.set_hosted_usage(
-        current_user["id"], body.device_id, body.hosted_bytes
+        principal.user_id, body.device_id, body.hosted_bytes
     )
     if not ok:
         raise HTTPException(status_code=404, detail="device not found")
@@ -77,7 +79,7 @@ async def set_hosting(
 @router.post("/placement", response_model=PlacementResponse)
 async def placement(
     body: PlacementRequest,
-    current_user: dict = Depends(get_current_user),
+    principal: Principal = Depends(require("device")),
     db: aiosqlite.Connection = Depends(get_db),
 ):
     """카피 배치 후보(≤count)를 반환한다.
@@ -87,7 +89,7 @@ async def placement(
     """
     service = ReplicationService(db)
     holders = await service.placement(
-        current_user["id"], body.size, body.count, body.exclude,
+        principal.user_id, body.size, body.count, body.exclude,
         exclude_locations=[tuple(loc) for loc in body.exclude_locations],
     )
     return PlacementResponse(holders=[
@@ -100,13 +102,13 @@ async def placement(
 @router.post("/chunks", status_code=status.HTTP_200_OK)
 async def register_chunk(
     body: ChunkRegisterRequest,
-    current_user: dict = Depends(get_current_user),
+    principal: Principal = Depends(require("device")),
     db: aiosqlite.Connection = Depends(get_db),
 ):
     """청크를 등록한다(소유자 기준)."""
     service = ReplicationService(db)
     await service.register_chunk(
-        current_user["id"], body.chunk_id, body.file_ref, body.idx, body.size,
+        principal.user_id, body.chunk_id, body.file_ref, body.idx, body.size,
         chunk_hash=body.hash,
     )
     return {"status": "ok"}
@@ -115,12 +117,12 @@ async def register_chunk(
 @router.get("/chunks/{file_ref}", response_model=list[ChunkInfo])
 async def list_chunks(
     file_ref: str,
-    current_user: dict = Depends(get_current_user),
+    principal: Principal = Depends(require("device")),
     db: aiosqlite.Connection = Depends(get_db),
 ):
     """파일(file_ref)에 속한 청크 목록(idx 순)을 반환한다(복구용, 소유자 한정)."""
     service = ReplicationService(db)
-    rows = await service.list_chunks(current_user["id"], file_ref)
+    rows = await service.list_chunks(principal.user_id, file_ref)
     return [
         ChunkInfo(
             chunk_id=r["chunk_id"], idx=r["idx"], size=r["size"],
@@ -133,7 +135,7 @@ async def list_chunks(
 @router.get("/manifest/{file_ref}", response_model=FileManifestResponse)
 async def file_manifest(
     file_ref: str,
-    current_user: dict = Depends(get_current_user),
+    principal: Principal = Depends(require("device")),
     db: aiosqlite.Connection = Depends(get_db),
 ):
     """파일의 청크 목록과 각 청크의 카피 위치를 한 번에 반환한다(소유자 한정).
@@ -142,7 +144,7 @@ async def file_manifest(
     청크 수만큼 왕복이 생기던 것을 요청 1회로 줄인다.
     """
     service = ReplicationService(db)
-    rows = await service.file_manifest(current_user["id"], file_ref)
+    rows = await service.file_manifest(principal.user_id, file_ref)
     return FileManifestResponse(chunks=[
         ChunkManifestEntry(
             chunk_id=r["chunk_id"], idx=r["idx"], size=r["size"],
@@ -163,13 +165,13 @@ async def file_manifest(
 @router.post("/replicas", status_code=status.HTTP_200_OK)
 async def record_replica(
     body: ReplicaRequest,
-    current_user: dict = Depends(get_current_user),
+    principal: Principal = Depends(require("device")),
     db: aiosqlite.Connection = Depends(get_db),
 ):
     """카피 위치를 등록한다(기기+소스 단위 멱등)."""
     service = ReplicationService(db)
     ok = await service.record_replica(
-        current_user["id"], body.chunk_id, body.holder_device_id,
+        principal.user_id, body.chunk_id, body.holder_device_id,
         body.source_id,
     )
     if not ok:
@@ -182,7 +184,7 @@ async def record_replica(
 @router.delete("/replicas", status_code=status.HTTP_200_OK)
 async def remove_replica(
     body: ReplicaRequest,
-    current_user: dict = Depends(get_current_user),
+    principal: Principal = Depends(require("device")),
     db: aiosqlite.Connection = Depends(get_db),
 ):
     """카피 위치 등록을 해제한다(이전 완료 후 원래 위치 정리).
@@ -192,7 +194,7 @@ async def remove_replica(
     """
     service = ReplicationService(db)
     ok = await service.remove_replica(
-        current_user["id"], body.chunk_id, body.holder_device_id,
+        principal.user_id, body.chunk_id, body.holder_device_id,
         body.source_id,
     )
     if not ok:
@@ -203,7 +205,7 @@ async def remove_replica(
 @router.get("/replicas/{chunk_id}", response_model=list[HolderInfo])
 async def list_replicas(
     chunk_id: str,
-    current_user: dict = Depends(get_current_user),
+    principal: Principal = Depends(require("device")),
     db: aiosqlite.Connection = Depends(get_db),
 ):
     """청크의 카피 위치 목록(기기+소스, 온라인/주소)을 반환한다(복구용)."""
@@ -222,7 +224,7 @@ async def list_replicas(
 @router.get("/health/{chunk_id}", response_model=HealthResponse)
 async def chunk_health(
     chunk_id: str,
-    current_user: dict = Depends(get_current_user),
+    principal: Principal = Depends(require("device")),
     db: aiosqlite.Connection = Depends(get_db),
 ):
     """청크 카피 수와 위치 분포(카피 수 / 서로 다른 기기 수)."""

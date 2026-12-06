@@ -39,6 +39,13 @@ async def test_oauth_google_new_user(client: AsyncClient, db: aiosqlite.Connecti
     assert "access_token" in data
     assert "refresh_token" in data
     assert data["token_type"] == "bearer"
+    # OAuth 로그인은 항상 웹 세션 토큰이다(auth_time 포함)
+    from app.security import decode_token
+
+    claims = decode_token(data["access_token"])
+    assert claims["aud"] == "web"
+    assert claims["auth_time"] > 0
+    assert decode_token(data["refresh_token"])["aud"] == "web"
 
     # DB에 사용자 생성 확인
     cursor = await db.execute(

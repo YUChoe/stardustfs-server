@@ -77,11 +77,12 @@ StardustFS는 여러 디바이스의 스토리지를 하나의 가상 파일서�
   `app/routers/` 의 `require(...)` 의존성이 집행하고(매트릭스는
   `.kiro/specs/security-hardening/design.md` 3.3) 오류 본문은 `{detail, code}` 다.
   `/auth/refresh`·`/auth/logout`(자기 refresh)·`/auth/logout-all`(웹 전용: 모든 refresh
-  폐기 + `token_version` 증가 + 모든 기기 폐기)이 세션을 관리한다.
+  폐기 + `token_version` 증가 + 모든 기기 폐기)이 세션을 관리한다. `/auth/me`(웹 전용)는
+  이메일과 재로그인까지 남은 시간을 준다.
 - device: 웹이 `POST /devices` 로 등록 대기 기기와 1회용 등록 코드(10분, 웹 로그인 10분
   이내만)를 만들고, 기기는 코드를 `/enroll` 로 교환한다. `/devices/{id}/revoke`(폐기,
   복제 레지스트리 보존), `/devices/{id}/enrollment-code`(재등록 코드, 같은 device_id
-  복구). 기기는 자기 device_id 에 대해서만 heartbeat·소스·호스팅·공유를 쓴다. UDP
+  복구, 웹이 `GET` 으로 waiting/enrolled/expired 를 확인). 기기는 자기 device_id 에 대해서만 heartbeat·소스·호스팅·공유를 쓴다. UDP
   랑데부도 기기 토큰의 device_id 와 메시지 device_id 가 같아야 한다. 릴레이 요청자
   신원(`requester_user_id/device_id`)은 서버가 토큰으로 채운다.
 - 메타데이터 백업/동기화: 암호화 blob 또는 records 모드(사용자별 첫 쓰기로 고정, 단일

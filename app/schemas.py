@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, EmailStr, Field
 
@@ -139,6 +140,13 @@ class UserResponse(BaseModel):
     created_at: datetime
 
 
+class WebSessionResponse(BaseModel):
+    """웹 세션 정보. stepup_remaining_seconds 가 0 이면 디바이스 추가 전에 재로그인한다."""
+
+    email: str
+    stepup_remaining_seconds: int
+
+
 # === Device 관련 ===
 
 
@@ -154,6 +162,12 @@ class DeviceCodeResponse(BaseModel):
     device_id: str
     code: str
     expires_at: datetime
+
+
+class EnrollmentCodeStatusResponse(BaseModel):
+    """최근 등록 코드의 상태. 코드 원문과 HMAC 은 담지 않는다."""
+
+    status: Literal["waiting", "enrolled", "expired"]
 
 
 class DeviceResponse(BaseModel):

@@ -8,7 +8,7 @@ import aiosqlite
 from fastapi import APIRouter, Depends, status
 
 from app.config import get_settings
-from app.dependencies import Principal, get_db, require
+from app.dependencies import Principal, get_db, require, stepup_remaining_seconds
 from app.exceptions import (
     DeviceNotFoundError,
     StardustException,
@@ -27,6 +27,7 @@ from app.schemas import (
     UserResponse,
     VerifyRequest,
     VerifyResponse,
+    WebSessionResponse,
 )
 from app.security import create_peer_token, decode_token
 from app.services import cutover_stats
@@ -109,6 +110,15 @@ async def oauth_login(
     token_service = TokenService(db)
     tokens = await token_service.create_token_pair(user_id, audience="web")
     return tokens
+
+
+@router.get("/me", response_model=WebSessionResponse)
+async def me(principal: Principal = Depends(require("web"))):
+    """현재 웹 세션의 이메일과 step-up 남은 시간. 토큰에는 이메일이 없다."""
+    return WebSessionResponse(
+        email=principal.email,
+        stepup_remaining_seconds=max(0, int(stepup_remaining_seconds(principal))),
+    )
 
 
 @router.post("/refresh", response_model=TokenResponse)

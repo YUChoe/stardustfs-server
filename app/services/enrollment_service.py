@@ -147,6 +147,28 @@ class EnrollmentService:
         logger.info("Enrolment code issued for device %s", device_id)
         return {"device_id": device_id, "code": code, "expires_at": expires_at}
 
+    async def code_status(self, device_id: str) -> str:
+        """최근 발급 코드의 상태: waiting | enrolled | expired (호출자가 소유 검증).
+
+        이미 등록된 기기의 재등록은 devices 행만으로 구분할 수 없어 코드 사용 여부로
+        판정한다. 최근 코드를 발급한 뒤 이전 코드로 등록해도 enrolled 다.
+        """
+        # created_at 과 used_at 은 구분자(공백/T)가 달라 datetime() 으로 맞춘다.
+        cursor = await self.db.execute(
+            "SELECT c.expires_at, c.used_at IS NOT NULL OR EXISTS ("
+            "  SELECT 1 FROM enrollment_codes o WHERE o.device_id = c.device_id "
+            "  AND datetime(o.used_at) > datetime(c.created_at)) AS enrolled "
+            "FROM enrollment_codes c WHERE c.device_id = ? "
+            "ORDER BY c.rowid DESC LIMIT 1",
+            (device_id,),
+        )
+        row = await cursor.fetchone()
+        if row is not None and row["enrolled"]:
+            return "enrolled"
+        if row is None or row["expires_at"] <= _now_str():
+            return "expired"
+        return "waiting"
+
     async def exchange(
         self, raw_code: str, client_nonce: str, os: str, connection_address: str
     ) -> dict | None:

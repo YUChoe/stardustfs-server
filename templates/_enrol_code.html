@@ -1,0 +1,20 @@
+<div id="enrol-code-panel" class="enrol-code-panel" style="display:none;">
+    <strong>{{ t.enrol_code_heading }}</strong>
+    <span id="enrol-code-device" class="enrol-code-meta"></span>
+    <div id="enrol-code-active">
+        <div class="enrol-code-row">
+            <span id="enrol-code" class="enrol-code"></span>
+            <button type="button" id="enrol-code-copy" class="btn btn-small btn-neutral">{{ t.btn_copy_code }}</button>
+            <span id="enrol-code-copied" class="enrol-code-meta" role="status"></span>
+        </div>
+        <p>{{ t.enrol_code_next.format(minutes=code_minutes) }}</p>
+        <p class="enrol-code-meta">{{ t.enrol_code_waiting }}</p>
+        <p class="enrol-code-meta">{{ t.enrol_code_get_app }}
+            <a href="{{ download_url }}">{{ t.btn_download_windows }}</a>. {{ t.download_smartscreen }}</p>
+    </div>
+    <div id="enrol-code-done" class="success-msg" role="status" style="display:none;"></div>
+    <div class="enrol-code-meta">
+        <span id="enrol-code-countdown"></span>
+        <button type="button" id="enrol-code-hide" class="btn btn-small btn-neutral">{{ t.btn_hide_code }}</button>
+    </div>
+</div>

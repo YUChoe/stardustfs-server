@@ -47,6 +47,25 @@
     </main>
 
     <script>
+    // 가입에 쓴 자격 증명으로 일반 로그인(POST /auth/login)을 거친다. 실패하면 로그인
+    // 화면으로 보낸다(계정은 이미 만들어졌으므로 가입 실패로 표시하지 않는다).
+    async function loginAfterRegister(email, password) {
+        try {
+            const resp = await fetch('/auth/login', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({email, password})
+            });
+            if (resp.ok) {
+                const data = await resp.json();
+                localStorage.setItem('access_token', data.access_token);
+                localStorage.setItem('refresh_token', data.refresh_token);
+                return '/dashboard';
+            }
+        } catch (err) {}
+        return '/auth/login';
+    }
+
     document.getElementById('register-form').addEventListener('submit', async (e) => {
         e.preventDefault();
         const email = document.getElementById('email').value;
@@ -55,6 +74,8 @@
         const successEl = document.getElementById('success-msg');
         errorEl.style.display = 'none';
         successEl.style.display = 'none';
+        const button = e.target.querySelector('button');
+        button.disabled = true;
 
         try {
             const resp = await fetch('/auth/register', {
@@ -65,7 +86,8 @@
             if (resp.ok) {
                 successEl.textContent = '{{ t.register_success }}';
                 successEl.style.display = 'block';
-                setTimeout(() => { window.location.href = '/auth/login'; }, 1500);
+                window.location.href = await loginAfterRegister(email, password);
+                return;
             } else {
                 const data = await resp.json();
                 errorEl.textContent = data.detail || '{{ t.register_error }}';
@@ -75,6 +97,7 @@
             errorEl.textContent = '{{ t.network_error }}';
             errorEl.style.display = 'block';
         }
+        button.disabled = false;
     });
     </script>
 </body>

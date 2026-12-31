@@ -20,6 +20,7 @@ from app.schemas import (
     DeviceSourceEntry,
     DeviceSourcesReport,
     DeviceWithSources,
+    EnrollmentCodeStatusResponse,
     HeartbeatRequest,
 )
 from app.services.device_service import DeviceService
@@ -70,6 +71,19 @@ async def issue_enrollment_code(
     return await EnrollmentService(db).issue_code_for_device(
         principal.user_id, device_id
     )
+
+
+@router.get(
+    "/{device_id}/enrollment-code", response_model=EnrollmentCodeStatusResponse
+)
+async def enrollment_code_status(
+    device_id: str,
+    principal: Principal = Depends(require("web")),
+    db: aiosqlite.Connection = Depends(get_db),
+):
+    """본인 기기의 최근 등록 코드 상태(등록 코드 화면의 자동 갱신용)."""
+    await DeviceService(db).get_owned_device(principal.user_id, device_id)
+    return {"status": await EnrollmentService(db).code_status(device_id)}
 
 
 @router.post("/{device_id}/revoke")

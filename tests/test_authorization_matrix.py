@@ -18,8 +18,10 @@ WEB, DEVICE = "web", "device"
 MATRIX: list[tuple[str, str, dict | None, set[str]]] = [
     ("POST", "/devices", {"name": "x"}, {WEB}),
     ("POST", "/devices/{dev}/enrollment-code", None, {WEB}),
+    ("GET", "/devices/{dev}/enrollment-code", None, {WEB}),
     ("POST", "/devices/{dev}/revoke", None, {WEB}),
     ("DELETE", "/devices/{dev}", None, {WEB}),
+    ("GET", "/auth/me", None, {WEB}),
     ("POST", "/auth/logout-all", None, {WEB}),
     ("POST", "/auth/logout", {"refresh_token": "x"}, {WEB, DEVICE}),
     ("GET", "/devices", None, {WEB, DEVICE}),

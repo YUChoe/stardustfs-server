@@ -12,6 +12,11 @@ router = APIRouter(tags=["pages"])
 
 templates = Jinja2Templates(directory="templates")
 
+# 클라이언트 단일 실행파일(최신 릴리스의 고정 이름 자산)
+CLIENT_DOWNLOAD_URL = (
+    "https://github.com/YUChoe/stardustfs/releases/latest/download/StardustFS.exe"
+)
+
 
 def _site_base(request: Request) -> str:
     """canonical/og URL용 절대 도메인. STARDUST_SITE_URL 우선, 없으면 요청 host."""
@@ -38,7 +43,7 @@ async def landing_page(
     return templates.TemplateResponse(
         request=request,
         name="landing.html",
-        context={"t": t, "seo": seo},
+        context={"t": t, "seo": seo, "download_url": CLIENT_DOWNLOAD_URL},
     )
 
 
@@ -112,11 +117,17 @@ async def dashboard_page(
     lang: str | None = Query(default=None),
 ):
     """사용자 세션 관리 대시보드. 클라이언트 측 인증 확인."""
+    settings = get_settings()
     accept_lang = request.headers.get("accept-language")
     detected = detect_language(accept_lang, lang)
     t = get_translations(detected)
     return templates.TemplateResponse(
         request=request,
         name="dashboard.html",
-        context={"t": t},
+        context={
+            "t": t,
+            "download_url": CLIENT_DOWNLOAD_URL,
+            "code_minutes": settings.enrollment_code_ttl_seconds // 60,
+            "stepup_minutes": settings.web_stepup_max_age_seconds // 60,
+        },
     )

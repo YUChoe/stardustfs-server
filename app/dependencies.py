@@ -130,8 +130,15 @@ def require_own_device(principal: Principal, device_id: str | None) -> None:
         raise DeviceMismatchError()
 
 
+def stepup_remaining_seconds(principal: Principal) -> float:
+    """재로그인 없이 step-up 작업을 할 수 있는 남은 시간(초). 음수면 지났다."""
+    if principal.auth_time is None:
+        return -1
+    max_age = get_settings().web_stepup_max_age_seconds
+    return principal.auth_time + max_age - time.time()
+
+
 def require_recent_login(principal: Principal) -> None:
     """step-up: 웹 세션의 실제 로그인(auth_time)이 최근이어야 한다(아니면 401)."""
-    max_age = get_settings().web_stepup_max_age_seconds
-    if principal.auth_time is None or time.time() - principal.auth_time > max_age:
+    if stepup_remaining_seconds(principal) < 0:
         raise ReauthRequiredError()

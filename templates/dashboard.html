@@ -36,23 +36,23 @@
                         <p id="metadata-status" class="metadata-status"></p>
                     </div>
                     <div id="notice" class="error-msg" style="display:none;"></div>
+                    <div id="reauth-notice" class="warn-msg" style="display:none;">
+                        {{ t.reauth_required.format(minutes=stepup_minutes) }}
+                        <a href="/auth/login" id="reauth-link">{{ t.btn_signin_again }}</a>
+                    </div>
                     <form id="add-device-form" class="device-add">
                         <input type="text" id="device-name" maxlength="100" required
                                placeholder="{{ t.placeholder_device_name }}">
                         <button type="submit" class="btn btn-primary btn-small">{{ t.btn_add_device }}</button>
                     </form>
                     <p class="hint metadata-status">{{ t.add_device_hint }}</p>
-                    <div id="enrol-code-panel" class="enrol-code-panel" style="display:none;">
-                        <strong>{{ t.enrol_code_heading }}</strong>
-                        <span id="enrol-code-device" class="enrol-code-meta"></span>
-                        <div id="enrol-code" class="enrol-code"></div>
-                        <div class="enrol-code-meta">
-                            <span id="enrol-code-countdown"></span>
-                            <button type="button" id="enrol-code-hide" class="btn btn-small btn-neutral">{{ t.btn_hide_code }}</button>
-                        </div>
-                    </div>
+                    {% include "_enrol_code.html" %}
                     <div id="devices-list" class="devices-list">
                         <p class="loading">{{ t.loading }}</p>
+                    </div>
+                    <div id="onboarding" class="onboarding" style="display:none;">
+                        <h3>{{ t.download_heading }}</h3>
+                        {% include "_download.html" %}
                     </div>
                 </div>
 
@@ -86,14 +86,15 @@
         confirmRevoke: {{ t.confirm_revoke|tojson }},
         confirmDelete: {{ t.confirm_delete_device|tojson }},
         confirmLogoutAll: {{ t.confirm_logout_all|tojson }},
-        reauth: {{ t.reauth_required|tojson }},
-        signinAgain: {{ t.btn_signin_again|tojson }},
         tooManyCodes: {{ t.too_many_codes|tojson }},
         rateLimited: {{ t.rate_limited|tojson }},
         actionFailed: {{ t.action_failed|tojson }},
         codeFor: {{ t.enrol_code_for|tojson }},
         expiresIn: {{ t.enrol_code_expires_in|tojson }},
         codeExpired: {{ t.enrol_code_expired|tojson }},
+        codeDone: {{ t.enrol_code_done|tojson }},
+        copied: {{ t.code_copied|tojson }},
+        copyFailed: {{ t.code_copy_failed|tojson }},
         syncMode: {{ t.metadata_mode_label|tojson }},
         modes: {
             none: {{ t.metadata_mode_none|tojson }},
@@ -112,7 +113,34 @@
         return { 'Authorization': 'Bearer ' + getToken(), 'Content-Type': 'application/json' };
     }
 
-    async function refreshToken() {
+    // 같은 refresh 토큰을 두 번 보내면 서버가 재사용으로 보고 기기 토큰까지 모두 폐기한다.
+    // 그래서 한 페이지 안에서는 refreshing 으로, 탭 사이에서는 Web Locks 로 하나로 합친다.
+    // Web Locks 가 없으면 탭 간 보호가 없으므로 자동 확인은 갱신을 시작하지 않는다.
+    const CAN_LOCK = !!navigator.locks;
+    const LOCK_SETTLE_MS = 200;
+    let refreshing = null;
+
+    // staleToken: 401 을 받은 요청이 쓴 access 토큰
+    function refreshToken(staleToken) {
+        if (!refreshing) {
+            const work = CAN_LOCK
+                ? navigator.locks.request('stardustfs-token-refresh', () => refreshOnce(staleToken))
+                : refreshOnce(staleToken);
+            refreshing = work.finally(() => { refreshing = null; });
+        }
+        return refreshing;
+    }
+
+    async function refreshOnce(staleToken) {
+        const current = getToken();
+        if (current && current !== staleToken) return true;  // 다른 탭이 이미 갱신했다
+        const ok = await rotateToken();
+        // localStorage 는 다른 탭에 비동기로 전파된다. 새 토큰이 보일 때까지 잠금을 쥔다.
+        if (ok && CAN_LOCK) await new Promise(done => setTimeout(done, LOCK_SETTLE_MS));
+        return ok;
+    }
+
+    async function rotateToken() {
         const rt = localStorage.getItem(REFRESH_KEY);
         if (!rt) return false;
         try {
@@ -138,12 +166,14 @@
     // 401 이면 토큰을 갱신해 한 번 재시도하고, 갱신할 수 없으면(컷오버 전 세션 포함)
     // 로그인 화면으로 보낸다. 단 step-up(reauth_required)은 로그인 화면으로 보내지
     // 않고 호출자가 재로그인을 안내한다(갱신해도 auth_time 이 바뀌지 않는다).
-    async function apiFetch(url, options = {}) {
+    async function apiFetch(url, options = {}, mayRefresh = true) {
+        const usedToken = getToken();
         options.headers = authHeaders();
         let resp = await fetch(url, options);
         if (resp.status === 401) {
             if (await errorCode(resp) === 'reauth_required') return resp;
-            const refreshed = await refreshToken();
+            if (!mayRefresh) return resp;
+            const refreshed = await refreshToken(usedToken);
             if (refreshed) {
                 options.headers = authHeaders();
                 resp = await fetch(url, options);
@@ -179,30 +209,46 @@
         clearSession();
     }
 
-    function parseJwt(token) {
-        try {
-            const base64Url = token.split('.')[1];
-            const base64 = base64Url.replace(/-/g, '+').replace(/_/g, '/');
-            return JSON.parse(atob(base64));
-        } catch (e) { return null; }
-    }
-
     function escapeHtml(str) {
         const div = document.createElement('div');
         div.textContent = str;
         return div.innerHTML;
     }
 
-    function showNotice(message, withSigninLink) {
+    function showNotice(message) {
         const el = document.getElementById('notice');
         el.textContent = message;
-        if (withSigninLink) {
-            const link = document.createElement('a');
-            link.href = '/auth/login';
-            link.textContent = ' ' + T.signinAgain;
-            el.appendChild(link);
-        }
         el.style.display = 'block';
+    }
+
+    // --- 재로그인 안내(step-up). 입력하던 이름은 같은 탭에서만 이어받는다. ---
+    const RESUME_KEY = 'resume_device_name';
+
+    function showReauth(visible) {
+        document.getElementById('reauth-notice').style.display = visible ? 'block' : 'none';
+    }
+
+    document.getElementById('reauth-link').addEventListener('click', () => {
+        sessionStorage.setItem(RESUME_KEY, document.getElementById('device-name').value);
+    });
+
+    function resumeAddDevice() {
+        const name = sessionStorage.getItem(RESUME_KEY);
+        if (name === null) return;
+        sessionStorage.removeItem(RESUME_KEY);
+        const input = document.getElementById('device-name');
+        input.value = name;
+        input.focus();
+    }
+
+    async function loadSession() {
+        const resp = await apiFetch('/auth/me');
+        if (!resp || !resp.ok) return;
+        const data = await resp.json();
+        document.getElementById('user-email').textContent = data.email;
+        const left = data.stepup_remaining_seconds;
+        showReauth(left <= 0);
+        if (left > 0) setTimeout(() => showReauth(true), left * 1000);
     }
 
     function clearNotice() {
@@ -211,19 +257,29 @@
 
     async function explainFailure(resp) {
         if (resp.status === 401 && await errorCode(resp) === 'reauth_required') {
-            showNotice(T.reauth, true);
+            showReauth(true);
+            document.getElementById('reauth-link').focus();
         } else if (resp.status === 429) {
             const code = await errorCode(resp);
-            showNotice(code === 'too_many_codes' ? T.tooManyCodes : T.rateLimited, false);
+            showNotice(code === 'too_many_codes' ? T.tooManyCodes : T.rateLimited);
         } else {
-            showNotice(T.actionFailed, false);
+            showNotice(T.actionFailed);
         }
     }
 
     // --- 등록 코드 표시와 남은 시간 ---
     let countdownTimer = null;
+    let pollTimer = null;
+    let shownDevice = null;
+    const POLL_MS = 3000;
 
     function showEnrolCode(deviceName, data) {
+        hideEnrolCode();
+        shownDevice = { id: data.device_id, name: deviceName };
+        pollTimer = setTimeout(pollEnrolment, POLL_MS, shownDevice);
+        document.getElementById('enrol-code-active').style.display = 'block';
+        document.getElementById('enrol-code-done').style.display = 'none';
+        document.getElementById('enrol-code-copied').textContent = '';
         const panel = document.getElementById('enrol-code-panel');
         document.getElementById('enrol-code').textContent = data.code;
         document.getElementById('enrol-code-device').textContent = ' · ' + T.codeFor + ': ' + deviceName;
@@ -231,12 +287,12 @@
         const expires = new Date(data.expires_at + 'Z').getTime();
         const countdown = document.getElementById('enrol-code-countdown');
         panel.style.display = 'block';
-        if (countdownTimer) clearInterval(countdownTimer);
         const tick = () => {
             const left = Math.max(0, Math.round((expires - Date.now()) / 1000));
             if (left === 0) {
                 countdown.textContent = T.codeExpired;
                 document.getElementById('enrol-code').textContent = '';
+                document.getElementById('enrol-code-active').style.display = 'none';
                 clearInterval(countdownTimer);
                 return;
             }
@@ -248,9 +304,52 @@
     }
 
     function hideEnrolCode() {
-        if (countdownTimer) clearInterval(countdownTimer);
+        clearInterval(countdownTimer);
+        clearTimeout(pollTimer);
+        shownDevice = null;
         document.getElementById('enrol-code').textContent = '';
         document.getElementById('enrol-code-panel').style.display = 'none';
+    }
+
+    // 표시 중인 코드가 쓰이거나 만료될 때까지 확인한다. 응답을 기다리는 사이 다른
+    // 코드로 바뀌었거나 숨겼으면 결과를 버린다.
+    async function pollEnrolment(device) {
+        let status = 'waiting';
+        try {
+            const resp = await apiFetch(
+                '/devices/' + encodeURIComponent(device.id) + '/enrollment-code', {}, CAN_LOCK);
+            if (!resp) return;
+            if (resp.ok) status = (await resp.json()).status;
+            else if (resp.status === 404) status = 'gone';
+        } catch (e) {}  // 일시적 네트워크 오류는 다음 주기에 다시 확인한다
+        if (shownDevice !== device) return;
+        if (status === 'waiting') {
+            pollTimer = setTimeout(pollEnrolment, POLL_MS, device);
+        } else if (status === 'enrolled') {
+            clearInterval(countdownTimer);
+            document.getElementById('enrol-code').textContent = '';
+            document.getElementById('enrol-code-countdown').textContent = '';
+            document.getElementById('enrol-code-active').style.display = 'none';
+            const done = document.getElementById('enrol-code-done');
+            done.textContent = T.codeDone.replace('{device}', () => device.name);
+            done.style.display = 'block';
+            loadDevices();
+        } else if (status === 'gone') {
+            hideEnrolCode();
+            loadDevices();
+        }
+    }
+
+    async function copyEnrolCode() {
+        const code = document.getElementById('enrol-code');
+        const result = document.getElementById('enrol-code-copied');
+        try {
+            await navigator.clipboard.writeText(code.textContent);
+            result.textContent = T.copied;
+        } catch (e) {
+            getSelection().selectAllChildren(code);
+            result.textContent = T.copyFailed;
+        }
     }
 
     function statusLabel(d) {
@@ -274,6 +373,7 @@
             return;
         }
         const devices = await resp.json();
+        document.getElementById('onboarding').style.display = devices.length ? 'none' : 'block';
         if (devices.length === 0) {
             container.innerHTML = '<p class="empty">' + escapeHtml(T.noDevices) + '</p>';
             return;
@@ -368,6 +468,7 @@
         }
     });
 
+    document.getElementById('enrol-code-copy').addEventListener('click', copyEnrolCode);
     document.getElementById('enrol-code-hide').addEventListener('click', hideEnrolCode);
 
     document.getElementById('logout-btn').addEventListener('click', (e) => {
@@ -407,15 +508,12 @@
 
     // 초기화
     (async () => {
-        const token = getToken();
-        if (!token) {
+        if (!getToken()) {
             window.location.href = '/auth/login';
             return;
         }
-        const payload = parseJwt(token);
-        if (payload && payload.sub) {
-            document.getElementById('user-email').textContent = payload.sub;
-        }
+        resumeAddDevice();
+        await loadSession();
         await loadDevices();
         await loadMetadataStatus();
     })();

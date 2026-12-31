@@ -666,3 +666,79 @@ footer {
 .btn-neutral:hover {
   background: #30363d;
 }
+
+.enrol-code-row {
+  display: flex;
+  flex-wrap: wrap;
+  white-space: nowrap;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+#enrol-code-copied {
+  white-space: normal;
+}
+
+.enrol-code-panel a {
+  color: #58a6ff;
+}
+
+.warn-msg {
+  background: #3d321f;
+  border: 1px solid #d29922;
+  color: #f0f6fc;
+  padding: 0.6rem 0.85rem;
+  border-radius: 6px;
+  font-size: 0.9rem;
+  margin-bottom: 1rem;
+}
+
+.warn-msg a {
+  display: inline-block;
+  color: #f0f6fc;
+  font-weight: 600;
+  text-decoration: underline;
+}
+
+/* Download guide (landing, empty dashboard) */
+.download {
+  padding: 1rem 0 2rem;
+  text-align: center;
+}
+
+.download h2,
+.onboarding h3 {
+  color: #f0f6fc;
+  margin-bottom: 1rem;
+}
+
+.onboarding {
+  margin-top: 1rem;
+}
+
+.download-steps {
+  display: inline-block;
+  text-align: left;
+  padding-left: 1.25rem;
+  margin-bottom: 1rem;
+}
+
+.download .btn,
+.onboarding .btn {
+  display: table;
+}
+
+.download .btn {
+  margin: 0 auto;
+}
+
+.download-note {
+  color: #8b949e;
+  font-size: 0.85rem;
+  max-width: 600px;
+  margin-top: 0.75rem;
+}
+
+.download .download-note {
+  margin: 0.75rem auto 0;
+}
